@@ -1,0 +1,2721 @@
+# =============================================================================
+# snk-cutandrun — Snakemake port of nf-core/cutandrun 3.2.2
+#
+# Every rule mirrors one nf-core process (named in the comment above each rule)
+# and runs inside the same Singularity image the nf-core module uses
+# (config/containers.yaml). nf-core bin/ scripts live in scripts/, assets in
+# assets/. Published files follow the nf-core publishDir layout under `outdir`;
+# files nf-core keeps only in its work/ directory go to `workdir`.
+#
+# Ported: the whole workflow — genome preparation (gunzip/untar/bowtie2-build,
+# GTF2BED, blacklist -> allowed regions), FastQC/Trim Galore, bowtie2 target and
+# spike-in alignment, read filtering, Picard duplicate marking/removal, linear
+# de-duplication, Spikein/None (bedtools genomecov) or deepTools normalisation,
+# SEACR and MACS2 peak calling (with and without IgG), consensus peaks (group or
+# all), IGV session, deepTools heatmaps and QC, peak QC (FRiP, counts,
+# reproducibility, upset plots), fragment lengths, preseq, software versions and
+# MultiQC. Flow switches (run_*/skip_*/only_*) follow conf/flowswitch.config.
+#
+# Not produced: Nextflow run metadata (pipeline_info execution reports, MultiQC
+# workflow summary section). CUSTOM_DUMPSOFTWAREVERSIONS is the
+# software_versions rule (its Workflow section names Snakemake).
+# Changed:
+#   - nf-core orders multi-sample tool inputs (multiBamSummary, computeMatrix
+#     all_genes, bedtools intersect -b) by channel arrival or work-dir path;
+#     here they are sorted by sample id.
+#   - BOWTIE2_BUILD_TARGET and _SPIKEIN both publish to 00_genome/index/bowtie2
+#     in nf-core (the target build, finishing last, overwrites the spike-in one);
+#     here a spike-in index built next to a built target index stays in the workdir.
+#   - PRESEQ_LCEXTRAP has errorStrategy 'ignore' in nf-core; here a failure is
+#     recorded by a checkpoint and its outputs are left out, as in nf-core.
+#
+# Rules run in shadow directories with their inputs linked under the file names
+# Nextflow stages, so file names embedded in outputs (BAM @PG lines, samtools
+# stats, MACS2 .xls, Picard metrics, peak bed FILENAME column) match nf-core.
+#
+# Run:  snakemake --cores N --sdm apptainer   (or: pipeline run cutandrun ...)
+# =============================================================================
+
+import csv
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.request
+from collections import OrderedDict
+from decimal import Decimal, Context, ROUND_HALF_UP, Inexact
+
+configfile: "config/config.yaml"
+configfile: "config/containers.yaml"
+
+SCRIPTS = os.path.join(workflow.basedir, "scripts")
+ASSETS = os.path.join(workflow.basedir, "assets")
+sys.path.insert(0, SCRIPTS)
+import check_samplesheet  # noqa: E402
+
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+def container_path(key):
+    path = config["containers"][key]
+    return path if os.path.isabs(path) else os.path.join(workflow.basedir, path)
+
+
+def flag(key):
+    value = config.get(key)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "null")
+    return bool(value)
+
+
+def param(key):
+    """A nf-core param that defaults to null ("" or missing here -> None)."""
+    value = config.get(key)
+    return None if value in ("", None) else value
+
+
+def gstr(value):
+    """A param as Groovy renders it in a command line (1.0 stays 1.0, 2.7e9 as given)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def is_url(path):
+    return str(path).startswith(("http://", "https://", "ftp://", "s3://"))
+
+
+def basename_noext(path):
+    """Nextflow Path.baseName: file name without its last extension."""
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def alternation(names):
+    names = list(names)
+    return "|".join(re.escape(n) for n in names) if names else "(?!x)x"
+
+
+def read_text(path):
+    if is_url(path):
+        with urllib.request.urlopen(path) as fh:
+            return fh.read().decode()
+    with open(path) as fh:
+        return fh.read()
+
+
+def _mem_mb(text):
+    m = re.fullmatch(r"\s*([0-9.]+)\s*\.?\s*([KMGT]?B)\s*", str(text), re.I)
+    if not m:
+        raise ValueError(f"Cannot parse memory {text!r}")
+    scale = {"B": 1 / 1024 ** 2, "KB": 1 / 1024, "MB": 1, "GB": 1024, "TB": 1024 ** 2}[m.group(2).upper()]
+    return int(float(m.group(1)) * scale)
+
+
+def cpus(label):
+    """task.cpus: the label's cpus capped by max_cpus (check_max)."""
+    spec = config["resources"].get(label, config["resources"]["default"])
+    return max(1, min(int(spec["cpus"]), int(config["max_cpus"])))
+
+
+def mem(label):
+    """task.memory.mega: the label's memory capped by max_memory."""
+    spec = config["resources"].get(label, config["resources"]["default"])
+    return min(_mem_mb(spec["memory"]), _mem_mb(config["max_memory"]))
+
+
+# nextflow.config process.shell (bash -euo pipefail). HPC hosts (Lmod) export a
+# `which` shell function that leaks into containers; drop it.
+shell.prefix(
+    "set -euo pipefail; unset -f which 2>/dev/null || true; export PYTHONNOUSERSITE=1 "
+    "MPLCONFIGDIR=${{TMPDIR:-/tmp}}/mplcfg; "
+)
+
+# -----------------------------------------------------------------------------
+# iGenomes (main.nf getGenomeAttribute / getGenomeAttributeSpikeIn). nf-core
+# reads s3://ngi-igenomes directly; here the default base is the public HTTPS
+# mirror, which serves single files only, so iGenomes index directories are
+# only used when igenomes_base is a local mirror (otherwise the index is built).
+# -----------------------------------------------------------------------------
+def _load_genomes():
+    import yaml as _yaml
+
+    if flag("igenomes_ignore"):
+        return {}
+    with open(os.path.join(workflow.basedir, "config/igenomes.yaml")) as fh:
+        return _yaml.safe_load(fh)
+
+
+GENOMES = _load_genomes()
+
+
+def _ig_value(value, what):
+    base = str(config.get("igenomes_base") or "s3://ngi-igenomes/igenomes/").rstrip("/")
+    if base.startswith("s3://ngi-igenomes/"):
+        base = "https://ngi-igenomes.s3.amazonaws.com/" + base[len("s3://ngi-igenomes/"):]
+    value = value.format(igenomes_base=base, project_dir=workflow.basedir)
+    if value.endswith("/") and re.match(r"^(https?|ftp)://", value):
+        print(f"WARNING: iGenomes {what} index {value} is a remote directory; it will be built locally "
+              "instead (set igenomes_base to a local iGenomes mirror to use it).", file=sys.stderr)
+        return None
+    return value.rstrip("/")
+
+
+if param("genome") and GENOMES and config["genome"] not in GENOMES:
+    raise ValueError(f"The provided genome '{config['genome']}' is not available in the iGenomes file. "
+                     f"Currently, the available genome keys are: {', '.join(GENOMES)}")
+for _p, _k in {"fasta": "fasta", "bowtie2": "bowtie2", "gtf": "gtf", "gene_bed": "bed12",
+               "blacklist": "blacklist"}.items():
+    if not param(_p) and param("genome") and _k in GENOMES.get(config["genome"], {}):
+        config[_p] = _ig_value(GENOMES[config["genome"]][_k], _p) or ""
+if config["normalisation_mode"] == "Spikein":
+    for _p, _k in {"spikein_fasta": "fasta", "spikein_bowtie2": "bowtie2"}.items():
+        if not param(_p) and param("spikein_genome") and _k in GENOMES.get(config["spikein_genome"], {}):
+            config[_p] = _ig_value(GENOMES[config["spikein_genome"]][_k], _p) or ""
+
+# -----------------------------------------------------------------------------
+# Parameter validation (WorkflowCutandrun.initialise, workflows/cutandrun.nf)
+# -----------------------------------------------------------------------------
+if not param("fasta"):
+    raise ValueError("Genome fasta file not specified with e.g. 'fasta: genome.fa' or via iGenomes.")
+NORM = config["normalisation_mode"]
+SPIKEIN = NORM == "Spikein"
+if SPIKEIN and not param("spikein_fasta"):
+    raise ValueError("Spike-in fasta file not specified with e.g. 'spikein_fasta: genome.fa'.")
+if not param("gtf"):
+    raise ValueError("No GTF annotation specified!")
+if config["aligner"] != "bowtie2":
+    raise ValueError("aligner must be bowtie2 (the only aligner of nf-core/cutandrun 3.2.2).")
+CALLERS = [c.strip().lower() for c in str(param("peakcaller") or "seacr").split(",")]
+if len(set(["seacr", "macs2"] + CALLERS)) != 2:
+    raise ValueError(f"Invalid variant calller option: {config['peakcaller']}. Valid options: seacr, macs2")
+PRIMARY = CALLERS[0]
+
+# -----------------------------------------------------------------------------
+# Flow switches (conf/flowswitch.config)
+# -----------------------------------------------------------------------------
+RUN = dict(genome_prep=True, input_check=True, cat_fastq=True, trim_galore_fastqc=True, alignment=True,
+           read_filter=True, preseq=True, mark_dups=True, remove_dups=True, remove_linear_dups=False,
+           peak_calling=True, consensus_all=False, reporting=True, deeptools_heatmaps=True,
+           deeptools_qc=True, peak_qc=True, multiqc=True, igv=True)
+if config["consensus_peak_mode"] == "all":
+    RUN["consensus_all"] = True
+if flag("remove_linear_duplicates"):
+    RUN["remove_linear_dups"] = True
+if flag("skip_removeduplicates") or not RUN["mark_dups"]:
+    RUN["remove_dups"] = False
+if flag("skip_removeduplicates"):
+    RUN["remove_linear_dups"] = False
+for _skip, _run in [("skip_preseq", "preseq"), ("skip_heatmaps", "deeptools_heatmaps"),
+                    ("skip_dt_qc", "deeptools_qc"), ("skip_peak_qc", "peak_qc"), ("skip_igv", "igv")]:
+    if flag(_skip):
+        RUN[_run] = False
+if flag("skip_reporting"):
+    RUN.update(reporting=False, preseq=False, multiqc=False)
+_ALL_OFF = ["read_filter", "preseq", "mark_dups", "remove_dups", "remove_linear_dups", "peak_calling", "reporting"]
+if flag("only_input"):
+    RUN.update({k: False for k in ["genome_prep", "cat_fastq", "trim_galore_fastqc", "alignment"] + _ALL_OFF},
+               multiqc=False)
+if flag("only_genome"):
+    RUN.update({k: False for k in ["input_check", "cat_fastq", "trim_galore_fastqc", "alignment"] + _ALL_OFF},
+               multiqc=False)
+if flag("only_preqc"):
+    RUN.update({k: False for k in ["genome_prep", "alignment"] + _ALL_OFF}, multiqc=True)
+if flag("only_alignment"):
+    RUN.update({k: False for k in _ALL_OFF}, multiqc=True)
+if flag("only_filtering"):
+    RUN.update(peak_calling=False, reporting=False, multiqc=True)
+if flag("only_peak_calling"):
+    RUN.update(reporting=False, multiqc=True)
+if flag("skip_multiqc"):
+    RUN["multiqc"] = False
+
+O = config["outdir"].rstrip("/")
+W = (config.get("workdir") or f"{O}/temp_workdir").rstrip("/")
+
+# Remote inputs (FASTQ / reference URLs) are staged into {W}/inputs/ by
+# fetch_remote, the equivalent of Nextflow's automatic staging of remote files.
+REMOTE = {}
+
+
+def stage(path):
+    if not path or not is_url(path):
+        return path
+    name = os.path.basename(path)
+    if REMOTE.get(name, path) != path:
+        raise ValueError(f"Two remote inputs share the file name {name!r}.")
+    REMOTE[name] = path
+    return f"{W}/inputs/{name}"
+
+
+# -----------------------------------------------------------------------------
+# Reference files (PREPARE_GENOME)
+# -----------------------------------------------------------------------------
+SAVE_REF = flag("save_reference")
+GEN = f"{O}/00_genome" if SAVE_REF else f"{W}/00_genome"
+GUNZIP_SRC = {}  # GUNZIP_*: output name in {W}/gunzip -> .gz source
+
+
+def gunzipped(path):
+    path = stage(path)
+    if not path.endswith(".gz"):
+        return path
+    name = os.path.basename(path)[:-3]
+    GUNZIP_SRC[name] = path
+    return f"{W}/gunzip/{name}"
+
+
+FASTA = gunzipped(config["fasta"])
+FASTA_NAME = os.path.basename(FASTA)
+FAI = f"{GEN}/{FASTA_NAME}.fai"            # SAMTOOLS_FAIDX
+SIZES = f"{GEN}/{FASTA_NAME}.sizes"        # TARGET_CHROMSIZES
+SPK_FASTA = gunzipped(config["spikein_fasta"]) if SPIKEIN else None
+SPK_FASTA_NAME = os.path.basename(SPK_FASTA) if SPK_FASTA else ""
+SPK_SIZES = f"{GEN}/{SPK_FASTA_NAME}.sizes" if SPIKEIN else None  # SPIKEIN_CHROMSIZES
+GTF = gunzipped(config["gtf"])
+if param("gene_bed"):
+    GENE_BED = gunzipped(config["gene_bed"])
+else:
+    GENE_BED = f"{GEN}/annotation/{basename_noext(GTF)}.bed"  # GTF2BED: ${gtf.baseName}.bed
+GENE_BED_NAME = os.path.basename(GENE_BED)
+# ANNOTATION_BEDTOOLS_SORT / TABIX_BGZIPTABIX meta.id: the bed file name
+# (up to the first dot when gene_bed was given gzipped)
+ANNOT_ID = GENE_BED_NAME.split(".")[0] if str(param("gene_bed") or "").endswith(".gz") else GENE_BED_NAME
+ANNOT_SORTED = f"{GEN}/annotation/{ANNOT_ID}.sorted.bed"
+ANNOT_GZ = f"{GEN}/annotation/{ANNOT_ID}.bed.gz"
+BLACKLIST = stage(config["blacklist"]) if param("blacklist") else None
+if BLACKLIST and not is_url(BLACKLIST) and not os.path.isabs(BLACKLIST) and not os.path.exists(BLACKLIST):
+    BLACKLIST = os.path.join(workflow.basedir, BLACKLIST)  # e.g. assets/blacklists/hg38-blacklist.bed
+ALLOWED = f"{GEN}/blacklist.bed" if BLACKLIST else None  # BLACKLIST_BEDTOOLS_COMPLEMENT output
+
+UNTAR_SRC = {}  # UNTAR_INDEX_*: output dir name -> .tar.gz source
+
+
+def index_path(value, built):
+    if not value:
+        return built
+    value = stage(value)
+    if value.endswith(".tar.gz"):
+        name = os.path.basename(value)[: -len(".tar.gz")]  # archive.baseName - .tar
+        UNTAR_SRC[name] = value
+        return f"{GEN}/index/{name}"
+    return value.rstrip("/")
+
+
+BT2_INDEX = index_path(param("bowtie2"), f"{GEN}/index/bowtie2")
+# BOWTIE2_BUILD_TARGET and _SPIKEIN both publish their "bowtie2" dir to 00_genome/index/bowtie2;
+# when both run, the (slower) target build overwrites the spike-in one, so a spike-in
+# index built next to a built target index stays unpublished.
+BT2_SPK_BUILT = f"{W}/00_genome/index/bowtie2_spikein" if not param("bowtie2") else f"{GEN}/index/bowtie2"
+BT2_SPK_INDEX = index_path(param("spikein_bowtie2") if SPIKEIN else None, BT2_SPK_BUILT) if SPIKEIN else None
+SPK_FAI = f"{GEN}/{SPK_FASTA_NAME}.fai" if SPIKEIN else None  # SPIKEIN_CHROMSIZES also publishes the .fai
+
+# Mitochondrial read removal (FILTER_READS:SAMTOOLS_VIEW ext.args2)
+MITO = param("mito_name")
+if MITO is None and param("genome"):
+    MITO = GENOMES.get(config["genome"], {}).get("mito_name")
+MITO_ARGS = f"-e 'rname != \"{MITO}\"'" if flag("remove_mitochondrial_reads") and MITO else ""
+
+# -----------------------------------------------------------------------------
+# Samplesheet (SAMPLESHEET_CHECK + INPUT_CHECK)
+# -----------------------------------------------------------------------------
+# bin/check_samplesheet.py is run here to derive the sample ids the DAG needs;
+# the samplesheet_check rule runs it again in its container to publish
+# pipeline_info/samplesheet.valid.csv.
+USE_CONTROL = "true" if flag("use_control") else "false"
+INPUT = stage(config["input"]) if is_url(config["input"]) else config["input"]
+with tempfile.TemporaryDirectory() as _tmp:
+    _raw = os.path.join(_tmp, "samplesheet.csv")
+    with open(_raw, "w") as fh:
+        fh.write(read_text(config["input"]))
+    _cwd = os.getcwd()
+    os.chdir(_tmp)
+    try:
+        check_samplesheet.check_samplesheet(_raw, "samplesheet.valid.csv", USE_CONTROL)
+    except SystemExit as e:
+        raise ValueError(f"Samplesheet check failed for {config['input']} (see message above).") from e
+    finally:
+        os.chdir(_cwd)
+    with open(os.path.join(_tmp, "samplesheet.valid.csv")) as fh:
+        _rows = list(csv.DictReader(fh))
+
+# workflows/cutandrun.nf: meta.id drops the _T<n> suffix; technical replicates
+# are grouped (groupTuple) and concatenated by CAT_FASTQ.
+SAMPLES = OrderedDict()
+for _r in _rows:
+    _sid = "_".join(_r["id"].split("_")[:-1])
+    _ctrl = _r["is_control"] == "1"
+    _s = SAMPLES.setdefault(_sid, dict(
+        id=_sid, group=_r["group"], replicate=int(_r["replicate"]), single_end=_r["single_end"] == "1",
+        is_control=_ctrl, control_group=_r["group"] if _ctrl else _r["control"], fastqs=[]))
+    _s["fastqs"].append([stage(_r["fastq_1"])] + ([stage(_r["fastq_2"])] if _r["fastq_2"] else []))
+SAMPLES = OrderedDict(sorted(SAMPLES.items()))
+TARGETS = [s for s in SAMPLES if not SAMPLES[s]["is_control"]]
+CONTROLS = [s for s in SAMPLES if SAMPLES[s]["is_control"]]
+MULTI = [s for s in SAMPLES if len(SAMPLES[s]["fastqs"]) > 1]
+GROUPS = list(OrderedDict.fromkeys(SAMPLES[s]["group"] for s in TARGETS))
+
+
+def control_of(s):
+    """ch_*_control.cross(ch_*_target): control whose <group>_<replicate> is the target's control_group."""
+    cg = SAMPLES[s]["control_group"]
+    for c in CONTROLS:
+        if f"{SAMPLES[c]['group']}_{SAMPLES[c]['replicate']}" == cg:
+            return c
+    return None
+
+
+wildcard_constraints:
+    sample=alternation(SAMPLES),
+    target=alternation(TARGETS),
+    control=alternation(CONTROLS),
+    multi=alternation(MULTI),
+    mate="_1|_2",
+
+# -----------------------------------------------------------------------------
+# Output layout (conf/modules.config publishDir)
+# -----------------------------------------------------------------------------
+PRE = f"{O}/01_prealign"
+MERGED_DIR = f"{PRE}/merged_fastq" if flag("save_merged_fastq") else f"{W}/merged_fastq"
+FASTQC_DIR = f"{PRE}/pretrim_fastqc"
+TRIM_DIR = f"{PRE}/trimgalore"
+TRIM_READS_DIR = TRIM_DIR if flag("save_trimmed") else f"{W}/trimgalore"
+ALN = f"{O}/02_alignment/{config['aligner']}"
+ALN_PUB = flag("save_align_intermed") or not (RUN["read_filter"] or RUN["mark_dups"] or RUN["remove_dups"])
+FLT_PUB = flag("save_align_intermed") or not (RUN["mark_dups"] or RUN["remove_dups"])
+T_ALN = f"{ALN}/target" if ALN_PUB else f"{W}/02_alignment/target"
+T_FLT = f"{ALN}/target" if FLT_PUB else f"{W}/02_alignment/filtered"
+T_LOG = f"{ALN}/target/log"
+T_UNM = f"{ALN}/target/unmapped"
+SAVE_SPK = flag("save_spikein_aligned")
+S_ALN = f"{ALN}/spikein" if SAVE_SPK else f"{W}/02_alignment/spikein"
+S_LOG = f"{ALN}/spikein/log"
+S_UNM = f"{ALN}/spikein/unmapped" if SAVE_SPK else f"{W}/02_alignment/spikein/unmapped"
+MKD = f"{ALN}/target/markdup"
+DDP = f"{ALN}/target/dedup"
+LIN = f"{ALN}/target/linear_dedup"
+PK = f"{O}/03_peak_calling"
+BG_DIR = f"{PK}/01_bam_to_bedgraph"
+CLIP_DIR = f"{PK}/02_clip_bed"
+BW_DIR = f"{PK}/03_bed_to_bigwig"
+SEACR_DIR = f"{PK}/04_called_peaks/seacr"
+MACS_DIR = f"{PK}/04_called_peaks/macs2"
+CONS_DIR = f"{PK}/05_consensus_peaks"
+FRAG_DIR = f"{PK}/06_fragments_from_bams"
+REP = f"{O}/04_reporting"
+SAVE_UNALIGNED = flag("save_unaligned")
+DEDUP_TARGETS = flag("dedup_target_reads")
+
+
+# -----------------------------------------------------------------------------
+# BAM stages: each nf-core stage replaces ch_samtools_bam/bai/stats wholesale.
+# -----------------------------------------------------------------------------
+def stages():
+    st = ["align"]
+    if RUN["read_filter"]:
+        st.append("filter")
+    if RUN["mark_dups"]:
+        st.append("markdup")
+    if RUN["remove_dups"]:
+        st.append("dedup")
+    if RUN["remove_linear_dups"]:
+        st.append("linear")
+    return st
+
+
+def processes_target(s):
+    """DEDUPLICATE_PICARD / DEDUPLICATE_LINEAR: controls only unless dedup_target_reads."""
+    return DEDUP_TARGETS or SAMPLES[s]["is_control"]
+
+
+def stage_files(stage, s):
+    """bam/bai and (when this stage computes them for s) stats files."""
+    if stage == "align":
+        b, st = f"{T_ALN}/{s}.target.sorted.bam", f"{T_ALN}/{s}"
+    elif stage == "filter":
+        b, st = f"{T_FLT}/{s}.target.filtered.sorted.bam", f"{T_FLT}/{s}.target.filtered"
+    elif stage == "markdup":
+        b, st = f"{MKD}/{s}.target.markdup.sorted.bam", f"{MKD}/{s}"
+    elif stage == "dedup":
+        if not processes_target(s):
+            prev = stage_files(stages()[stages().index("dedup") - 1], s)
+            return dict(prev, stats=None, flagstat=None, idxstats=None)
+        b, st = f"{DDP}/{s}.target.dedup.sorted.bam", f"{DDP}/{s}"
+    elif stage == "linear":
+        b, st = f"{LIN}/{s}.target.linear_dedup.sorted.bam", f"{LIN}/{s}"
+    return dict(bam=b, bai=b + ".bai", stats=st + ".stats", flagstat=st + ".flagstat", idxstats=st + ".idxstats")
+
+
+def prev_files(stage, s):
+    st = stages()
+    return stage_files(st[st.index(stage) - 1], s)
+
+
+def final(s):
+    return stage_files(stages()[-1], s)
+
+
+def final_stats(s):
+    """ch_samtools_stats/flagstat/idxstats at the end of the BAM stages (may lack targets)."""
+    f = final(s)
+    return [f[k] for k in ("stats", "flagstat", "idxstats")] if f["stats"] else []
+
+
+def link(src, name):
+    """Shell: stage `src` in the cwd under the name Nextflow gives it."""
+    return f'ln -sf "$(realpath {src})" {name}'
+
+
+# -----------------------------------------------------------------------------
+# Reads
+# -----------------------------------------------------------------------------
+def raw_reads(s):
+    """ch_cat_fastq: CAT_FASTQ output for technical replicates, else the input files."""
+    if s in MULTI:
+        return [f"{MERGED_DIR}/{s}_1.merged.fastq.gz", f"{MERGED_DIR}/{s}_2.merged.fastq.gz"]
+    return SAMPLES[s]["fastqs"][0]
+
+
+def trimmed_reads(s):
+    if flag("skip_trimming"):
+        return raw_reads(s)
+    return [f"{TRIM_READS_DIR}/{s}_1.trimmed.fastq.gz", f"{TRIM_READS_DIR}/{s}_2.trimmed.fastq.gz"]
+
+
+# -----------------------------------------------------------------------------
+# Spike-in scale factor (PREPARE_PEAKCALLING): normalisation_c / bt2_total_aligned
+# as Groovy computes it (BigDecimal division, rendered as BigDecimal.toString).
+# -----------------------------------------------------------------------------
+def groovy_divide(left, right):
+    """Groovy BigDecimalMath.divideImpl: the exact quotient when it terminates, else
+    precision max(precision(a), precision(b)) + 10, scale capped at 10 (HALF_UP)."""
+    a, b = Decimal(str(left)), Decimal(str(right))
+    try:
+        q = Context(prec=10000, traps=[Inexact]).divide(a, b)
+        pref = max(0, -a.as_tuple().exponent) - max(0, -b.as_tuple().exponent)
+        q = q.normalize()
+        if -q.as_tuple().exponent < pref:
+            q = q.quantize(Decimal(1).scaleb(-pref))
+        return q
+    except Inexact:
+        prec = max(len(a.as_tuple().digits), len(b.as_tuple().digits)) + 10
+        q = Context(prec=prec, rounding=ROUND_HALF_UP).divide(a, b)
+        scale = min(max(-q.as_tuple().exponent, -a.as_tuple().exponent, -b.as_tuple().exponent), 10)
+        return q.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+
+
+def bigdecimal_str(value):
+    """BigDecimal.toString (plain notation for the magnitudes seen here)."""
+    return format(value, "f")
+
+
+# =============================================================================
+# Targets
+# =============================================================================
+def peak_files_primary(s):
+    if PRIMARY == "seacr":
+        return f"{SEACR_DIR}/{s}.seacr.peaks.{config['seacr_stringent']}.bed"
+    return f"{MACS_DIR}/{s}.macs2.peaks.cut.bed"
+
+
+def peak_files_secondary(s):
+    if len(CALLERS) < 2:
+        return None
+    if PRIMARY == "seacr":
+        return f"{MACS_DIR}/{s}.macs2.peaks.cut.bed"
+    return f"{SEACR_DIR}/{s}.seacr.peaks.{config['seacr_stringent']}.bed"
+
+
+def called(s):
+    """Targets that get peaks: with use_control, those with a matching control."""
+    return not flag("use_control") or control_of(s) is not None
+
+
+PEAK_TARGETS = [s for s in TARGETS if called(s)] if RUN["peak_calling"] else []
+MACS_EXT = "narrowPeak" if flag("macs2_narrow_peak") else "broadPeak"
+
+
+def macs_files(s):
+    out = [f"{MACS_DIR}/{s}.macs2_peaks.{MACS_EXT}", f"{MACS_DIR}/{s}.macs2_peaks.xls",
+           f"{MACS_DIR}/{s}.macs2.peaks.cut.bed"]
+    if flag("macs2_narrow_peak"):
+        out.append(f"{MACS_DIR}/{s}.macs2_summits.bed")
+    return out
+
+
+def consensus_ids():
+    """CONSENSUS_PEAKS: one per group; CONSENSUS_PEAKS_ALL: all_samples when > 1 sample."""
+    if not PEAK_TARGETS:
+        return []
+    if RUN["consensus_all"]:
+        return ["all_samples"] if len(PEAK_TARGETS) > 1 else []
+    return list(OrderedDict.fromkeys(SAMPLES[s]["group"] for s in PEAK_TARGETS))
+
+
+def consensus_members(cid):
+    if cid == "all_samples":
+        return PEAK_TARGETS
+    return [s for s in PEAK_TARGETS if SAMPLES[s]["group"] == cid]
+
+
+def summits(s):
+    if PRIMARY == "seacr":
+        return f"{W}/peak_calling/summits/{s}.max_signal.awk.txt"
+    return f"{MACS_DIR}/{s}.macs2_summits.bed" if flag("macs2_narrow_peak") else None
+
+
+def reprod_groups():
+    """PEAK_QC: groups with more than one replicate peak file."""
+    out = OrderedDict()
+    for s in PEAK_TARGETS:
+        out.setdefault(SAMPLES[s]["group"], []).append(s)
+    return {g: m for g, m in out.items() if len(m) > 1}
+
+
+def frip_targets():
+    """PEAK_FRIP joins peaks, fragments and the final flagstat (which may hold controls only)."""
+    return [s for s in PEAK_TARGETS if final(s)["stats"]]
+
+
+def preseq_ok(s):
+    with open(checkpoints.preseq.get(sample=s).output.status) as fh:
+        return fh.read().strip() == "ok"
+
+
+def preseq_reported():
+    """PRESEQ_LCEXTRAP versions: emitted only by the samples where preseq succeeded."""
+    return any(preseq_ok(s) for s in SAMPLES)
+
+
+def peaks_heatmap_ran():
+    """DEEPTOOLS_*_PEAKS run only for non-empty summit files."""
+    return any(os.path.exists(f"{REP}/deeptools_heatmaps/peaks/{s}.computeMatrix.mat.gz") for s in PEAK_TARGETS)
+
+
+def all_outputs(wc=None):
+    out = []
+    if RUN["input_check"]:
+        out.append(f"{O}/pipeline_info/samplesheet.valid.csv")
+    if RUN["genome_prep"]:
+        # GTF: GUNZIP_GTF runs whenever params.gtf ends in .gz, even when nothing reads it
+        out += [FASTA, GTF, FAI, SIZES, ANNOT_GZ, ANNOT_GZ + ".tbi", BT2_INDEX]
+        if SPIKEIN:
+            out += [SPK_SIZES, SPK_FAI, BT2_SPK_INDEX]
+        if ALLOWED:
+            out.append(ALLOWED)
+    if RUN["cat_fastq"]:
+        out += [f"{MERGED_DIR}/{s}{m}.merged.fastq.gz" for s in MULTI for m in ("_1", "_2")]
+    if RUN["trim_galore_fastqc"]:
+        if not flag("skip_fastqc"):
+            out += [f"{FASTQC_DIR}/{s}{m}_fastqc.{e}" for s in SAMPLES for m in ("_1", "_2") for e in ("html", "zip")]
+        if not flag("skip_trimming"):
+            out += [f"{TRIM_DIR}/{s}{m}.fastq.gz_trimming_report.txt" for s in SAMPLES for m in ("_1", "_2")]
+            out += [f"{TRIM_DIR}/fastqc/{s}{m}.trimmed_fastqc.{e}" for s in SAMPLES for m in ("_1", "_2")
+                    for e in ("html", "zip")]
+            out += [f for s in SAMPLES for f in trimmed_reads(s)]
+    if RUN["alignment"]:
+        out += [f"{T_LOG}/{s}.bowtie2.log" for s in SAMPLES]
+        out += [f"{T_ALN}/{s}.{k}" for s in SAMPLES for k in ("bam", "target.sorted.bam", "target.sorted.bam.bai",
+                                                               "stats", "flagstat", "idxstats")]
+        if SAVE_UNALIGNED:
+            out += [f"{T_UNM}/{s}.unmapped_{i}.fastq.gz" for s in SAMPLES for i in (1, 2)]
+        if SPIKEIN:
+            out += [f"{S_LOG}/{s}.spikein.bowtie2.log" for s in SAMPLES]
+            out += [f"{S_ALN}/{s}.{k}" for s in SAMPLES for k in ("spikein.bam", "spikein.sorted.bam",
+                                                                   "spikein.sorted.bam.bai", "stats",
+                                                                   "flagstat", "idxstats")]
+            if SAVE_UNALIGNED:
+                out += [f"{S_UNM}/{s}.spikein.unmapped_{i}.fastq.gz" for s in SAMPLES for i in (1, 2)]
+        for st in stages()[1:]:
+            for s in SAMPLES:
+                f = stage_files(st, s)
+                out += [f["bam"], f["bai"]] + [f[k] for k in ("stats", "flagstat", "idxstats") if f[k]]
+                if st == "filter":
+                    out.append(f"{T_FLT}/{s}.target.filtered.bam")
+                if st == "linear" and processes_target(s):
+                    out.append(f"{LIN}/{s}.target.linear_dedup_metrics.txt")
+        if RUN["mark_dups"]:
+            out += [f"{W}/meta/{s}_meta_picard_dups.awk.txt" for s in SAMPLES]
+        out += [f"{W}/meta/{s}_meta_bt2_target.awk.txt" for s in SAMPLES]
+        if RUN["preseq"]:
+            out += [f"{W}/preseq/{s}.status" for s in SAMPLES]
+            out += [f"{REP}/preseq/{s}.{e}" for s in SAMPLES if preseq_ok(s) for e in ("lc_extrap.txt", "command.log")]
+    if RUN["peak_calling"]:
+        out += [f"{d}/{s}.{e}" for s in SAMPLES for d, e in ((BG_DIR, "sorted.bedGraph"),
+                                                            (CLIP_DIR, "clipped.bedGraph"), (BW_DIR, "bigWig"))]
+        if "seacr" in CALLERS:
+            out += [f"{SEACR_DIR}/{s}.seacr.peaks.{config['seacr_stringent']}.bed" for s in PEAK_TARGETS]
+        if PRIMARY == "seacr":  # AWK_EXTRACT_SUMMITS runs on the primary seacr peaks, heatmaps or not
+            out += [summits(s) for s in PEAK_TARGETS]
+        if "macs2" in CALLERS:
+            out += [f for s in PEAK_TARGETS for f in macs_files(s)]
+        out += [f"{CONS_DIR}/{c}.{PRIMARY}.consensus.{e}" for c in consensus_ids()
+                for e in ("peak_counts.bed", "peaks.awk.bed")]
+        if flag("dump_scale_factors"):
+            out.append("scale-factors.csv")
+    if RUN["reporting"]:
+        if RUN["igv"]:
+            out.append(f"{REP}/igv/igv_session.xml")
+        if RUN["deeptools_heatmaps"] and RUN["peak_calling"]:
+            out += [f"{REP}/deeptools_heatmaps/gene/{s}.{e}" for s in TARGETS for e in
+                    ("computeMatrix.mat.gz", "computeMatrix.vals.mat.tab", "plotHeatmap.pdf", "plotHeatmap.mat.tab")]
+            out += [f"{W}/deeptools_heatmaps/peaks/{s}.done" for s in PEAK_TARGETS if summits(s)]
+            if flag("dt_calc_all_matrix") and TARGETS:
+                out += [f"{REP}/deeptools_heatmaps/gene_all/all_genes.{e}" for e in
+                        ("computeMatrix.mat.gz", "computeMatrix.vals.mat.tab", "plotHeatmap.pdf", "plotHeatmap.mat.tab")]
+        if RUN["deeptools_qc"]:
+            if len(SAMPLES) > 1:
+                out += [f"{REP}/deeptools_qc/all_bam.bamSummary.npz"]
+                out += [f"{REP}/deeptools_qc/all_target_bams.{e}" for e in
+                        ("plotCorrelation.pdf", "plotCorrelation.mat.tab", "plotPCA.pdf", "plotPCA.tab")]
+            out += [f"{REP}/deeptools_qc/{s}.plotFingerprint.{e}" for s in SAMPLES for e in
+                    ("pdf", "raw.txt", "qcmetrics.txt")]
+        if RUN["peak_qc"] and RUN["peak_calling"]:
+            out += [f"{FRAG_DIR}/{s}.frags.cut.bed" for s in TARGETS]
+            out += [f"{W}/peak_qc/frip/{s}_mqc.tsv" for s in frip_targets()]
+            out += [f"{W}/peak_qc/count/{s}_mqc.tsv" for s in PEAK_TARGETS]
+            out += [f"{W}/peak_qc/count_consensus/{c}_mqc.tsv" for c in consensus_ids()]
+            # CUT_CALC_REPROD runs on every peak file; only groups with >1 replicate go further
+            out += [f"{W}/peak_qc/reprod_cut/{s}.repro.cut.bed" for s in PEAK_TARGETS]
+            out += [f"{W}/peak_qc/reprod/{s}_mqc.tsv" for m in reprod_groups().values() for s in m]
+            out.append(f"{W}/peak_qc/plot_consensus.done")
+        out += [f"{FRAG_DIR}/{s}.frags.len.txt" for s in TARGETS]
+        if TARGETS:
+            out.append(f"{W}/frag_len/frag_len_mqc.yml")
+    if RUN["multiqc"]:
+        out.append(f"{REP}/multiqc/multiqc_report.html")
+    return out
+
+
+VERSIONS_YML = f"{O}/pipeline_info/software_versions.yml"
+
+
+rule all:
+    input:
+        lambda wc: all_outputs(wc) + ([VERSIONS_YML] if RUN["multiqc"] else []),
+
+
+localrules:
+    all,
+    fetch_remote,
+    scale_factor,
+    dump_scale_factors,
+    igv_session,
+
+
+# =============================================================================
+# Input staging
+# =============================================================================
+
+# Not an nf-core process: Nextflow stages remote inputs itself.
+rule fetch_remote:
+    output:
+        f"{W}/inputs/{{fname}}",
+    wildcard_constraints:
+        fname=alternation(REMOTE),
+    params:
+        url=lambda wc: REMOTE[wc.fname],
+    retries: 2
+    run:
+        import shutil
+
+        with urllib.request.urlopen(params.url) as src, open(output[0], "wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
+# INPUT_CHECK:SAMPLESHEET_CHECK (bin/check_samplesheet.py)
+rule samplesheet_check:
+    input:
+        INPUT,
+    output:
+        f"{O}/pipeline_info/samplesheet.valid.csv",
+    params:
+        script=f"{SCRIPTS}/check_samplesheet.py",
+    container:
+        container_path("python")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        python {params.script} "$(cd $R && realpath {input})" samplesheet.valid.csv {USE_CONTROL}
+        mv samplesheet.valid.csv $R/{output}
+        """
+
+
+# =============================================================================
+# PREPARE_GENOME
+# =============================================================================
+
+# GUNZIP_FASTA / GUNZIP_SPIKEIN_FASTA / GUNZIP_GTF / GUNZIP_BED
+rule gunzip:
+    input:
+        lambda wc: GUNZIP_SRC[wc.name],
+    output:
+        f"{W}/gunzip/{{name}}",
+    wildcard_constraints:
+        name=alternation(GUNZIP_SRC),
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "gzip -cd {input} > {output}"
+
+
+# GTF2BED (bin/gtf2bed; --names when igv_show_gene_names)
+rule gtf2bed:
+    input:
+        GTF,
+    output:
+        f"{GEN}/annotation/{basename_noext(GTF)}.bed",
+    params:
+        script=f"{SCRIPTS}/gtf2bed",
+        args="--names" if flag("igv_show_gene_names") else "",
+    container:
+        container_path("perl")
+    threads: cpus("process_low")
+    resources:
+        mem_mb=mem("process_low"),
+    shell:
+        "perl {params.script} {params.args} {input} > {output}"
+
+
+# ANNOTATION_BEDTOOLS_SORT (prefix ${meta.id}.sorted)
+rule annotation_bedtools_sort:
+    input:
+        GENE_BED,
+    output:
+        ANNOT_SORTED,
+    container:
+        container_path("bedtools_230")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        "bedtools sort -i {input} > {output}"
+
+
+# TABIX_BGZIPTABIX
+rule tabix_bgziptabix:
+    input:
+        ANNOT_SORTED,
+    output:
+        gz=ANNOT_GZ,
+        tbi=ANNOT_GZ + ".tbi",
+        # TABIX_BGZIPTABIX's publishDir has no versions.yml filter
+        versions=f"{GEN}/annotation/versions.yml",
+    container:
+        container_path("tabix")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        """
+        bgzip --threads {threads} -c {input} > {output.gz}
+        tabix {output.gz}
+        printf '"NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:TABIX_BGZIPTABIX":\n    tabix: %s\n' \
+            "$(echo $(tabix -h 2>&1) | sed 's/^.*Version: //; s/ .*$//')" > {output.versions}
+        """
+
+
+# SAMTOOLS_FAIDX
+rule samtools_faidx:
+    input:
+        FASTA,
+    output:
+        FAI,
+    container:
+        container_path("samtools")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        {link_fa}
+        samtools faidx {FASTA_NAME}
+        mv {FASTA_NAME}.fai $R/{output}
+        """.replace("{link_fa}", link("$R/{input}", FASTA_NAME))
+
+
+# TARGET_CHROMSIZES / SPIKEIN_CHROMSIZES (CUSTOM_GETCHROMSIZES)
+rule chromsizes:
+    input:
+        lambda wc: FASTA if wc.fa == FASTA_NAME else SPK_FASTA,
+    output:
+        f"{GEN}/{{fa}}.sizes",
+    wildcard_constraints:
+        fa=alternation([FASTA_NAME]),
+    container:
+        container_path("samtools_chromsizes")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input})" {wildcards.fa}
+        samtools faidx {wildcards.fa}
+        cut -f 1,2 {wildcards.fa}.fai > {wildcards.fa}.sizes
+        mv {wildcards.fa}.sizes $R/{output}
+        """
+
+
+# SPIKEIN_CHROMSIZES (CUSTOM_GETCHROMSIZES publishes the .fai and the .sizes)
+if SPIKEIN:
+
+    rule spikein_chromsizes:
+        input:
+            SPK_FASTA,
+        output:
+            sizes=SPK_SIZES,
+            fai=SPK_FAI,
+        params:
+            fa=SPK_FASTA_NAME,
+        container:
+            container_path("samtools_chromsizes")
+        threads: cpus("process_single")
+        resources:
+            mem_mb=mem("process_single"),
+        shadow:
+            "minimal"
+        shell:
+            """
+            R=$PWD; mkdir -p stage && cd stage
+            ln -sf "$(cd $R && realpath {input})" {params.fa}
+            samtools faidx {params.fa}
+            cut -f 1,2 {params.fa}.fai > {params.fa}.sizes
+            mv {params.fa}.sizes $R/{output.sizes}
+            cp -L {params.fa}.fai $R/{output.fai}
+            """
+
+
+# UNTAR_INDEX_TARGET / UNTAR_INDEX_SPIKEIN (ext.args2 --no-same-owner)
+rule untar_index:
+    input:
+        lambda wc: UNTAR_SRC[wc.name],
+    output:
+        directory(f"{GEN}/index/{{name}}"),
+    wildcard_constraints:
+        name=alternation(UNTAR_SRC),
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        """
+        mkdir -p {output}
+        if [[ $(tar -taf {input} | grep -o -P "^.*?\\/" | uniq | wc -l) -eq 1 ]]; then
+            tar -C {output} --strip-components 1 -xavf {input} --no-same-owner
+        else
+            tar -C {output} -xavf {input} --no-same-owner
+        fi
+        """
+
+
+# BOWTIE2_BUILD_TARGET / BOWTIE2_BUILD_SPIKEIN
+if not param("bowtie2"):
+
+    rule bowtie2_build_target:
+        input:
+            FASTA,
+        output:
+            directory(f"{GEN}/index/bowtie2"),
+        params:
+            name=basename_noext(FASTA),
+        container:
+            container_path("bowtie2_build")
+        threads: cpus("process_high")
+        resources:
+            mem_mb=mem("process_high"),
+        shell:
+            """
+            mkdir -p {output}
+            bowtie2-build --threads {threads} {input} {output}/{params.name}
+            """
+
+
+if SPIKEIN and not param("spikein_bowtie2"):
+
+    rule bowtie2_build_spikein:
+        input:
+            SPK_FASTA,
+        output:
+            directory(BT2_SPK_BUILT),
+        params:
+            name=basename_noext(SPK_FASTA),
+        container:
+            container_path("bowtie2_build")
+        threads: cpus("process_high")
+        resources:
+            mem_mb=mem("process_high"),
+        shell:
+            """
+            mkdir -p {output}
+            bowtie2-build --threads {threads} {input} {output}/{params.name}
+            """
+
+
+# BLACKLIST_AWK -> BLACKLIST_BEDTOOLS_INTERSECT -> BLACKLIST_BEDTOOLS_SORT ->
+# BLACKLIST_BEDTOOLS_COMPLEMENT: genome regions outside the blacklist.
+rule blacklist_awk:
+    input:
+        SIZES,
+    output:
+        f"{W}/blacklist/chromsizes.awk.bed",
+    params:
+        prog=r"""'{OFS = "\t"} {print $1, '0', $2}'""",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "awk {params.prog} {input} > {output}"
+
+
+rule blacklist_bedtools_intersect:
+    input:
+        bl=BLACKLIST or [],
+        sizes=rules.blacklist_awk.output,
+    output:
+        f"{W}/blacklist/intersect/blacklist.bed",
+    params:
+        name=os.path.basename(BLACKLIST) if BLACKLIST else "",
+    container:
+        container_path("bedtools_230")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input.bl})" {params.name}
+        ln -sf "$(cd $R && realpath {input.sizes})" chromsizes.awk.bed
+        bedtools intersect -a {params.name} -b chromsizes.awk.bed > blacklist.bed
+        mv blacklist.bed $R/{output}
+        """
+
+
+rule blacklist_bedtools_sort:
+    input:
+        bed=rules.blacklist_bedtools_intersect.output,
+        sizes=SIZES,
+    output:
+        f"{W}/blacklist/blacklist.sorted.bed",
+    container:
+        container_path("bedtools_230")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        "bedtools sort -i {input.bed} -g {input.sizes} > {output}"
+
+
+rule blacklist_bedtools_complement:
+    input:
+        bed=rules.blacklist_bedtools_sort.output,
+        sizes=SIZES,
+    output:
+        ALLOWED or f"{GEN}/blacklist.bed",
+    container:
+        container_path("bedtools_230")
+    threads: cpus("blacklist_complement")
+    resources:
+        mem_mb=mem("blacklist_complement"),
+    shell:
+        "bedtools complement -i {input.bed} -g {input.sizes} > {output}"
+
+
+# =============================================================================
+# Reads: CAT_FASTQ, FASTQC, TRIMGALORE
+# =============================================================================
+
+# CAT_FASTQ (technical replicates)
+rule cat_fastq:
+    input:
+        r1=lambda wc: [r[0] for r in SAMPLES[wc.multi]["fastqs"]],
+        r2=lambda wc: [r[1] for r in SAMPLES[wc.multi]["fastqs"]],
+    output:
+        r1=f"{MERGED_DIR}/{{multi}}_1.merged.fastq.gz",
+        r2=f"{MERGED_DIR}/{{multi}}_2.merged.fastq.gz",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        """
+        cat {input.r1} > {output.r1}
+        cat {input.r2} > {output.r2}
+        """
+
+
+# FASTQC_TRIMGALORE:FASTQC (ext.args --quiet; reads staged as <id>_<n>.<extension>, i.e. .gz)
+rule fastqc:
+    input:
+        lambda wc: raw_reads(wc.sample),
+    output:
+        html=[f"{FASTQC_DIR}/{{sample}}{m}_fastqc.html" for m in ("_1", "_2")],
+        zip=[f"{FASTQC_DIR}/{{sample}}{m}_fastqc.zip" for m in ("_1", "_2")],
+    container:
+        container_path("fastqc")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        set -- {input}
+        ln -sf "$(cd $R && realpath $1)" {wildcards.sample}_1.gz
+        ln -sf "$(cd $R && realpath $2)" {wildcards.sample}_2.gz
+        fastqc --quiet --threads {threads} {wildcards.sample}_1.gz {wildcards.sample}_2.gz
+        for m in 1 2; do
+            mv {wildcards.sample}_${{m}}_fastqc.html $R/{FASTQC_DIR}/
+            mv {wildcards.sample}_${{m}}_fastqc.zip $R/{FASTQC_DIR}/
+        done
+        """
+
+
+def trimgalore_cores():
+    c = cpus("process_high") - 4
+    return min(max(c, 1), 4)
+
+
+def trimgalore_args():
+    args = ["--fastqc", f"--nextseq {config['trim_nextseq']}" if float(config["trim_nextseq"] or 0) > 0 else ""]
+    clip = []
+    for key in ("clip_r1", "clip_r2", "three_prime_clip_r1", "three_prime_clip_r2"):
+        if float(config.get(key) or 0) > 0:
+            clip.append(f"--{key} {config[key]}")
+    return " ".join(args).strip(), " ".join(clip)
+
+
+# FASTQ_TRIMGALORE:TRIMGALORE (modules/local/for_patch/trimgalore)
+rule trimgalore:
+    input:
+        lambda wc: raw_reads(wc.sample),
+    output:
+        reads=[f"{TRIM_READS_DIR}/{{sample}}{m}.trimmed.fastq.gz" for m in ("_1", "_2")],
+        reports=[f"{TRIM_DIR}/{{sample}}{m}.fastq.gz_trimming_report.txt" for m in ("_1", "_2")],
+        html=[f"{TRIM_DIR}/fastqc/{{sample}}{m}.trimmed_fastqc.html" for m in ("_1", "_2")],
+        zip=[f"{TRIM_DIR}/fastqc/{{sample}}{m}.trimmed_fastqc.zip" for m in ("_1", "_2")],
+    params:
+        args=trimgalore_args()[0],
+        clip=trimgalore_args()[1],
+        cores=trimgalore_cores(),
+    container:
+        container_path("trimgalore")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        s={wildcards.sample}
+        set -- {input}
+        ln -sf "$(cd $R && realpath $1)" ${{s}}_1.fastq.gz
+        ln -sf "$(cd $R && realpath $2)" ${{s}}_2.fastq.gz
+        trim_galore {params.args} --cores {params.cores} --paired --gzip {params.clip} ${{s}}_1.fastq.gz ${{s}}_2.fastq.gz
+        mv ${{s}}_1_val_1.fq.gz $R/{output.reads[0]}
+        mv ${{s}}_2_val_2.fq.gz $R/{output.reads[1]}
+        mv ${{s}}_1_val_1_fastqc.html $R/{output.html[0]}
+        mv ${{s}}_2_val_2_fastqc.html $R/{output.html[1]}
+        mv ${{s}}_1_val_1_fastqc.zip $R/{output.zip[0]}
+        mv ${{s}}_2_val_2_fastqc.zip $R/{output.zip[1]}
+        mv ${{s}}_1.fastq.gz_trimming_report.txt $R/{output.reports[0]}
+        mv ${{s}}_2.fastq.gz_trimming_report.txt $R/{output.reports[1]}
+        """
+
+
+# =============================================================================
+# ALIGN_BOWTIE2
+# =============================================================================
+def bt2_args(spikein):
+    mode = "--end-to-end" if flag("end_to_end") else "--local"
+    if spikein:
+        return f"{mode} --very-sensitive --no-overlap --no-dovetail --no-mixed --no-discordant --phred33 --minins 10 --maxins 700"
+    return f"{mode} --very-sensitive --no-mixed --no-discordant --phred33 --minins 10 --maxins 700 --dovetail"
+
+
+def read_names(s):
+    """The names the reads are staged under in BOWTIE2_ALIGN."""
+    return [os.path.basename(p) for p in trimmed_reads(s)]
+
+
+BT2_SHELL = r"""
+R=$PWD; mkdir -p stage && cd stage
+ln -sf "$(cd $R && realpath {index})" {index_name}
+ln -sf "$(cd $R && realpath {r1})" {n1}
+ln -sf "$(cd $R && realpath {r2})" {n2}
+INDEX=`find -L ./ -name "*.rev.1.bt2" | sed "s/\.rev.1.bt2$//"`
+[ -z "$INDEX" ] && INDEX=`find -L ./ -name "*.rev.1.bt2l" | sed "s/\.rev.1.bt2l$//"`
+[ -z "$INDEX" ] && echo "Bowtie2 index files not found" 1>&2 && exit 1
+bowtie2 \
+    -x $INDEX \
+    -1 {n1} -2 {n2} \
+    --threads {threads} \
+    {unaligned} \
+    {args} \
+    2> {prefix}.bowtie2.log \
+    | samtools view --threads {threads} -o {prefix}.bam -
+if [ -f {prefix}.unmapped.fastq.1.gz ]; then
+    mv {prefix}.unmapped.fastq.1.gz {prefix}.unmapped_1.fastq.gz
+fi
+if [ -f {prefix}.unmapped.fastq.2.gz ]; then
+    mv {prefix}.unmapped.fastq.2.gz {prefix}.unmapped_2.fastq.gz
+fi
+"""
+
+
+def bt2_cmd(wc, input, output, threads, spikein):
+    s = wc.sample
+    prefix = f"{s}.spikein" if spikein else s
+    names = read_names(s)
+    index = BT2_SPK_INDEX if spikein else BT2_INDEX
+    cmd = BT2_SHELL.format(
+        index=input.index, index_name=os.path.basename(index), r1=input.reads[0], r2=input.reads[1],
+        n1=names[0], n2=names[1], threads=threads,
+        unaligned=f"--un-conc-gz {prefix}.unmapped.fastq.gz" if SAVE_UNALIGNED else "",
+        args=bt2_args(spikein), prefix=prefix)
+    cmd += f"mv {prefix}.bam $R/{output.bam}\nmv {prefix}.bowtie2.log $R/{output.log}\n"
+    if SAVE_UNALIGNED:
+        cmd += f"mv {prefix}.unmapped_1.fastq.gz $R/{output.unm[0]}\nmv {prefix}.unmapped_2.fastq.gz $R/{output.unm[1]}\n"
+    return cmd
+
+
+# ALIGN_BOWTIE2:BOWTIE2_TARGET_ALIGN
+rule bowtie2_target_align:
+    input:
+        reads=lambda wc: trimmed_reads(wc.sample),
+        index=BT2_INDEX,
+    output:
+        bam=f"{T_ALN}/{{sample}}.bam",
+        log=f"{T_LOG}/{{sample}}.bowtie2.log",
+        unm=[f"{T_UNM}/{{sample}}.unmapped_{i}.fastq.gz" for i in (1, 2)] if SAVE_UNALIGNED else [],
+    params:
+        cmd=lambda wc, input, output, threads: bt2_cmd(wc, input, output, threads, False),
+    container:
+        container_path("bowtie2_align")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# ALIGN_BOWTIE2:BOWTIE2_SPIKEIN_ALIGN (prefix ${meta.id}.spikein)
+rule bowtie2_spikein_align:
+    input:
+        reads=lambda wc: trimmed_reads(wc.sample),
+        index=BT2_SPK_INDEX or [],
+    output:
+        bam=f"{S_ALN}/{{sample}}.spikein.bam",
+        log=f"{S_LOG}/{{sample}}.spikein.bowtie2.log",
+        unm=[f"{S_UNM}/{{sample}}.spikein.unmapped_{i}.fastq.gz" for i in (1, 2)] if SAVE_UNALIGNED else [],
+    params:
+        cmd=lambda wc, input, output, threads: bt2_cmd(wc, input, output, threads, True),
+    container:
+        container_path("bowtie2_align")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# BAM_SORT_STATS_SAMTOOLS (SAMTOOLS_SORT + SAMTOOLS_INDEX + BAM_STATS_SAMTOOLS:
+# SAMTOOLS_STATS/FLAGSTAT/IDXSTATS), shared by every BAM stage.
+SORT_STATS_SHELL = r"""
+R=$PWD; mkdir -p stage && cd stage
+ln -sf "$(cd $R && realpath {inbam})" {inname}
+ln -sf "$(cd $R && realpath {fasta})" {fasta_name}
+samtools sort {sort_args} -@ {sort_cpus} -o {prefix}.bam -T {prefix} {inname}
+samtools index -@ {index_cpus1} {prefix}.bam
+samtools stats --threads 1 --reference {fasta_name} {prefix}.bam > {stats_prefix}.stats
+samtools flagstat --threads 1 {prefix}.bam > {stats_prefix}.flagstat
+samtools idxstats --threads 0 {prefix}.bam > {stats_prefix}.idxstats
+mv {prefix}.bam $R/{out_bam}
+mv {prefix}.bam.bai $R/{out_bai}
+mv {stats_prefix}.stats $R/{out_stats}
+mv {stats_prefix}.flagstat $R/{out_flagstat}
+mv {stats_prefix}.idxstats $R/{out_idxstats}
+"""
+
+
+def sort_stats_cmd(input, output, prefix, stats_prefix, fasta_name):
+    return SORT_STATS_SHELL.format(
+        inbam=input.bam, inname=os.path.basename(input.bam), fasta=input.fasta, fasta_name=fasta_name,
+        sort_args="", sort_cpus=cpus("process_medium"), index_cpus1=cpus("process_low") - 1, prefix=prefix,
+        stats_prefix=stats_prefix, out_bam=output.bam, out_bai=output.bai, out_stats=output.stats,
+        out_flagstat=output.flagstat, out_idxstats=output.idxstats)
+
+
+def sort_stats_outputs(bam, stats_prefix):
+    return dict(bam=bam, bai=bam + ".bai", stats=stats_prefix + ".stats", flagstat=stats_prefix + ".flagstat",
+                idxstats=stats_prefix + ".idxstats")
+
+
+# ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS (prefix ${meta.id}.target.sorted)
+rule align_sort_stats:
+    input:
+        bam=rules.bowtie2_target_align.output.bam,
+        fasta=FASTA,
+    output:
+        **sort_stats_outputs(f"{T_ALN}/{{sample}}.target.sorted.bam", f"{T_ALN}/{{sample}}"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.target.sorted", wc.sample,
+                                                     FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN (prefix ${meta.id}.spikein.sorted)
+rule spikein_sort_stats:
+    input:
+        bam=rules.bowtie2_spikein_align.output.bam,
+        fasta=SPK_FASTA or [],
+    output:
+        **sort_stats_outputs(f"{S_ALN}/{{sample}}.spikein.sorted.bam", f"{S_ALN}/{{sample}}"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.spikein.sorted", wc.sample,
+                                                     SPK_FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# EXTRACT_BT2_TARGET_META / EXTRACT_BT2_SPIKEIN_META (AWK_SCRIPT bt2_report_to_csv.awk)
+rule extract_bt2_meta:
+    input:
+        log=lambda wc: f"{T_LOG}/{wc.sample}.bowtie2.log" if wc.which == "target"
+        else f"{S_LOG}/{wc.sample}.spikein.bowtie2.log",
+        awk=f"{SCRIPTS}/bt2_report_to_csv.awk",
+    output:
+        f"{W}/meta/{{sample}}_meta_bt2_{{which}}.awk.txt",
+    wildcard_constraints:
+        which="target|spikein",
+    container:
+        container_path("ubuntu")
+    threads: 1
+    shell:
+        "awk -f {input.awk} {input.log} > {output}"
+
+
+# =============================================================================
+# FILTER_READS (SAMTOOLS_VIEW_SORT_STATS)
+# =============================================================================
+rule filter_reads_view:
+    input:
+        bam=lambda wc: stage_files("align", wc.sample)["bam"],
+        regions=ALLOWED or [],
+    output:
+        f"{T_FLT}/{{sample}}.target.filtered.bam",
+    params:
+        regions=f"-L {os.path.basename(ALLOWED)}" if ALLOWED else "",
+        link_regions=(f'ln -sf "$(cd $R && realpath {ALLOWED})" {os.path.basename(ALLOWED)}' if ALLOWED else ""),
+        args=f"-b -q {config['minimum_alignment_q_score']} -F 0x004 -F 0x0008 -f 0x001",
+        args2=MITO_ARGS,
+        threads1=cpus("process_medium") - 1,
+    container:
+        container_path("samtools_view")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        {params.link_regions}
+        samtools view --threads {params.threads1} {params.regions} {params.args} $n {params.args2} > {wildcards.sample}.target.filtered.bam
+        mv {wildcards.sample}.target.filtered.bam $R/{output}
+        """
+
+
+# FILTER_READS:SAMTOOLS_SORT (prefix .target.filtered.sorted) + SAMTOOLS_INDEX +
+# BAM_STATS_SAMTOOLS (prefix .target.filtered)
+rule filter_sort_stats:
+    input:
+        bam=rules.filter_reads_view.output[0],
+        fasta=FASTA,
+    output:
+        **sort_stats_outputs(f"{T_FLT}/{{sample}}.target.filtered.sorted.bam", f"{T_FLT}/{{sample}}.target.filtered"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.target.filtered.sorted",
+                                                     f"{wc.sample}.target.filtered", FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# =============================================================================
+# PRESEQ_LCEXTRAP (errorStrategy 'ignore': a failure leaves no outputs)
+# =============================================================================
+checkpoint preseq:
+    input:
+        bam=lambda wc: stages_input(wc.sample, "markdup"),
+    output:
+        status=f"{W}/preseq/{{sample}}.status",
+        dir=directory(f"{W}/preseq/{{sample}}"),
+    container:
+        container_path("preseq")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p $R/{output.dir} stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        if preseq lc_extrap -v -B -pe -output {wildcards.sample}.lc_extrap.txt $n 2> {wildcards.sample}.command.log; then
+            mv {wildcards.sample}.lc_extrap.txt {wildcards.sample}.command.log $R/{output.dir}/
+            echo ok > $R/{output.status}
+        else
+            cat {wildcards.sample}.command.log >&2 || true
+            echo failed > $R/{output.status}
+        fi
+        """
+
+
+rule preseq_publish:
+    input:
+        dir=f"{W}/preseq/{{sample}}",
+    output:
+        txt=f"{REP}/preseq/{{sample}}.lc_extrap.txt",
+        log=f"{REP}/preseq/{{sample}}.command.log",
+    threads: 1
+    shell:
+        """
+        cp {input.dir}/{wildcards.sample}.lc_extrap.txt {output.txt}
+        cp {input.dir}/{wildcards.sample}.command.log {output.log}
+        """
+
+
+def stages_input(s, stage):
+    """ch_samtools_bam as it enters `stage` (the output of the stage before it)."""
+    st = stages()
+    if stage not in st:
+        # preseq runs on the BAM after FILTER_READS (before duplicate marking)
+        st = st + [stage]
+    idx = st.index(stage) if stage in st else len(st)
+    return stage_files(st[idx - 1], s)["bam"]
+
+
+# =============================================================================
+# MARK_DUPLICATES_PICARD / DEDUPLICATE_PICARD
+# =============================================================================
+PICARD_SHELL = r"""
+R=$PWD; mkdir -p stage && cd stage
+n=$(basename {inbam})
+ln -sf "$(cd $R && realpath {inbam})" $n
+ln -sf "$(cd $R && realpath {inbam}.bai)" $n.bai
+ln -sf "$(cd $R && realpath {fasta})" {fasta_name}
+ln -sf "$(cd $R && realpath {fai})" {fasta_name}.fai
+picard \
+    -Xmx{xmx}M \
+    MarkDuplicates \
+    {args} \
+    --INPUT $n \
+    --OUTPUT {prefix}.bam \
+    --REFERENCE_SEQUENCE {fasta_name} \
+    --METRICS_FILE {prefix}.MarkDuplicates.metrics.txt
+mv {prefix}.bam $R/{out_bam}
+mv {prefix}.MarkDuplicates.metrics.txt $R/{out_metrics}
+"""
+
+
+def picard_cmd(input, output, prefix, remove):
+    args = (f"--ASSUME_SORT_ORDER coordinate --REMOVE_DUPLICATES {'true' if remove else 'false'} "
+            "--VALIDATION_STRINGENCY LENIENT --TMP_DIR tmp")
+    return PICARD_SHELL.format(inbam=input.bam, fasta=input.fasta, fasta_name=FASTA_NAME, fai=input.fai,
+                               xmx=int(mem("process_medium") * 0.8), args=args, prefix=prefix,
+                               out_bam=output.bam, out_metrics=output.metrics)
+
+
+# MARK_DUPLICATES_PICARD:PICARD_MARKDUPLICATES (prefix .target.markdup)
+rule picard_markduplicates:
+    input:
+        bam=lambda wc: prev_files("markdup", wc.sample)["bam"],
+        fasta=FASTA,
+        fai=FAI,
+    output:
+        bam=f"{W}/02_alignment/markdup/{{sample}}.target.markdup.bam",
+        metrics=f"{W}/02_alignment/markdup/{{sample}}.target.markdup.MarkDuplicates.metrics.txt",
+    params:
+        cmd=lambda wc, input, output: picard_cmd(input, output, f"{wc.sample}.target.markdup", False),
+    container:
+        container_path("picard")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS (prefix .target.markdup.sorted)
+rule markdup_sort_stats:
+    input:
+        bam=rules.picard_markduplicates.output.bam,
+        fasta=FASTA,
+    output:
+        **sort_stats_outputs(f"{MKD}/{{sample}}.target.markdup.sorted.bam", f"{MKD}/{{sample}}"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.target.markdup.sorted",
+                                                     wc.sample, FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# EXTRACT_PICARD_DUP_META:AWK (not published; feeds nothing downstream)
+rule extract_picard_dup_meta:
+    input:
+        rules.picard_markduplicates.output.metrics,
+    output:
+        f"{W}/meta/{{sample}}_meta_picard_dups.awk.txt",
+    container:
+        container_path("ubuntu")
+    threads: 1
+    shadow:
+        "minimal"
+    shell:
+        r"""
+        awk '/^[^#]/{{print}}' {input} > int1.txt && head -2 int1.txt > int2.txt && sed 's/\t/,/g' int2.txt > int3.txt && sed 's/.*/\L&/g' int3.txt > {output}
+        """
+
+
+# DEDUPLICATE_PICARD:PICARD_MARKDUPLICATES (prefix .target.dedup; controls only
+# unless dedup_target_reads)
+rule picard_dedup:
+    input:
+        bam=lambda wc: f"{MKD}/{wc.sample}.target.markdup.sorted.bam",
+        fasta=FASTA,
+        fai=FAI,
+    output:
+        bam=f"{W}/02_alignment/dedup/{{sample}}.target.dedup.bam",
+        metrics=f"{W}/02_alignment/dedup/{{sample}}.target.dedup.MarkDuplicates.metrics.txt",
+    params:
+        cmd=lambda wc, input, output: picard_cmd(input, output, f"{wc.sample}.target.dedup", True),
+    container:
+        container_path("picard")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS (prefix .target.dedup.sorted)
+rule dedup_sort_stats:
+    input:
+        bam=rules.picard_dedup.output.bam,
+        fasta=FASTA,
+    output:
+        **sort_stats_outputs(f"{DDP}/{{sample}}.target.dedup.sorted.bam", f"{DDP}/{{sample}}"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.target.dedup.sorted",
+                                                     wc.sample, FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# =============================================================================
+# DEDUPLICATE_LINEAR
+# =============================================================================
+LIN_RAW = f"{W}/02_alignment/linear_dedup"
+
+
+# DEDUPLICATE_LINEAR:SAMTOOLS_SORT (prefix ${meta.id})
+rule linear_sort:
+    input:
+        bam=lambda wc: prev_files("linear", wc.sample)["bam"],
+    output:
+        f"{LIN_RAW}/{{sample}}.bam",
+    params:
+        cpus=cpus("process_medium"),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        samtools sort -@ {params.cpus} -o {wildcards.sample}.bam -T {wildcards.sample} $n
+        mv {wildcards.sample}.bam $R/{output}
+        """
+
+
+# DEDUPLICATE_LINEAR:BEDTOOLS_BAMTOBED (ext.args "")
+rule linear_bamtobed:
+    input:
+        rules.linear_sort.output,
+    output:
+        f"{LIN_RAW}/{{sample}}.bed",
+    container:
+        container_path("bedtools_2310")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input})" {wildcards.sample}.bam
+        bedtools bamtobed -i {wildcards.sample}.bam > {wildcards.sample}.bed
+        mv {wildcards.sample}.bed $R/{output}
+        """
+
+
+# DEDUPLICATE_LINEAR:FIND_UNIQUE_READS (prefix .target.linear_dedup)
+rule find_unique_reads:
+    input:
+        bed=rules.linear_bamtobed.output,
+        header=f"{ASSETS}/multiqc/linear_duplication_header.txt",
+    output:
+        txt=f"{LIN_RAW}/{{sample}}.target.linear_dedup_unique_alignments.txt",
+        metrics=f"{LIN}/{{sample}}.target.linear_dedup_metrics.txt",
+        mqc=f"{LIN_RAW}/{{sample}}.target.linear_dedup_mqc.tsv",
+    params:
+        script=f"{SCRIPTS}/find_unique_reads.py",
+    container:
+        container_path("python_report")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        p={wildcards.sample}.target.linear_dedup
+        ln -sf "$(cd $R && realpath {input.bed})" {wildcards.sample}.bed
+        ln -sf "$(cd $R && realpath {input.header})" linear_duplication_header.txt
+        python {params.script} \
+            --bed_path {wildcards.sample}.bed \
+            --output_path "${{p}}_unique_alignments.txt" \
+            --metrics_path "${{p}}_metrics.txt" \
+            --header_path linear_duplication_header.txt \
+            --mqc_path "${{p}}_mqc.tsv"
+        mv ${{p}}_unique_alignments.txt $R/{output.txt}
+        mv ${{p}}_metrics.txt $R/{output.metrics}
+        mv ${{p}}_mqc.tsv $R/{output.mqc}
+        """
+
+
+# DEDUPLICATE_LINEAR:SAMTOOLS_VIEW (--qname-file, prefix .target.linear_dedup)
+rule linear_view:
+    input:
+        bam=lambda wc: prev_files("linear", wc.sample)["bam"],
+        bai=lambda wc: prev_files("linear", wc.sample)["bai"],
+        fasta=FASTA,
+        txt=rules.find_unique_reads.output.txt,
+    output:
+        f"{LIN_RAW}/{{sample}}.target.linear_dedup.bam",
+    params:
+        threads1=cpus("process_low") - 1,
+    container:
+        container_path("samtools")
+    threads: cpus("process_low")
+    resources:
+        mem_mb=mem("process_low"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        ln -sf "$(cd $R && realpath {input.bai})" $n.bai
+        ln -sf "$(cd $R && realpath {input.fasta})" {FASTA_NAME}
+        t=$(basename {input.txt})
+        ln -sf "$(cd $R && realpath {input.txt})" $t
+        samtools view --threads {params.threads1} --reference {FASTA_NAME} --qname-file $t -o {wildcards.sample}.target.linear_dedup.bam $n
+        mv {wildcards.sample}.target.linear_dedup.bam $R/{output}
+        """
+
+
+# DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS (prefix .target.linear_dedup.sorted;
+# targets pass through unchanged unless dedup_target_reads)
+rule linear_sort_stats:
+    input:
+        bam=lambda wc: f"{LIN_RAW}/{wc.sample}.target.linear_dedup.bam" if processes_target(wc.sample)
+        else prev_files("linear", wc.sample)["bam"],
+        fasta=FASTA,
+    output:
+        **sort_stats_outputs(f"{LIN}/{{sample}}.target.linear_dedup.sorted.bam", f"{LIN}/{{sample}}"),
+    params:
+        cmd=lambda wc, input, output: sort_stats_cmd(input, output, f"{wc.sample}.target.linear_dedup.sorted",
+                                                     wc.sample, FASTA_NAME),
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        "{params.cmd}"
+
+
+# =============================================================================
+# PREPARE_PEAKCALLING
+# =============================================================================
+
+# Spike-in scale factor (Groovy in PREPARE_PEAKCALLING; not an nf-core process)
+rule scale_factor:
+    input:
+        meta=lambda wc: f"{W}/meta/{wc.sample}_meta_bt2_spikein.awk.txt" if SPIKEIN else [],
+    output:
+        f"{W}/scale_factor/{{sample}}.txt",
+    run:
+        if SPIKEIN:
+            # bt2_total_aligned of the spike-in alignment; 0 -> normalisation_c / normalisation_c
+            with open(input.meta) as fh:
+                row = next(csv.DictReader(fh))
+            denom = int(row["bt2_total_aligned"])
+            c = config["normalisation_c"]
+            text = bigdecimal_str(groovy_divide(c, denom if denom != 0 else c))
+        elif NORM == "None":
+            text = "1"
+        elif SAMPLES[wildcards.sample]["is_control"]:
+            text = gstr(config["igg_scale_factor"])
+        else:
+            text = "1"
+        with open(output[0], "w") as fh:
+            fh.write(text + "\n")
+
+
+# PREPARE_PEAKCALLING dump_scale_factors (scale-factors.csv in the launch directory)
+rule dump_scale_factors:
+    input:
+        [f"{W}/scale_factor/{s}.txt" for s in SAMPLES],
+    output:
+        "scale-factors.csv",
+    run:
+        with open(output[0], "w") as out:
+            for s in SAMPLES:
+                with open(f"{W}/scale_factor/{s}.txt") as fh:
+                    out.write(f"{s},{SAMPLES[s]['group']},{fh.read().strip()}\n")
+
+
+# PREPARE_PEAKCALLING:BEDTOOLS_GENOMECOV (Spikein / None; ext.args -bg [-pc])
+rule bedtools_genomecov:
+    input:
+        bam=lambda wc: final(wc.sample)["bam"],
+        scale=f"{W}/scale_factor/{{sample}}.txt",
+    output:
+        f"{W}/peak_calling/bedgraph/{{sample}}.bedGraph",
+    params:
+        args="-bg -pc" if flag("extend_fragments") else "-bg",
+    container:
+        container_path("bedtools_2310")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        scale=$(cat $R/{input.scale})
+        extra=""
+        if [ "$scale" != "1" ]; then extra=" -scale $scale"; fi  # scale > 0 && scale != 1
+        bedtools genomecov -ibam $n {params.args}$extra > {wildcards.sample}.bedGraph
+        mv {wildcards.sample}.bedGraph $R/{output}
+        """
+
+
+# PREPARE_PEAKCALLING:DEEPTOOLS_BAMCOVERAGE (RPKM/CPM/BPM/RPGC; IgG x igg_scale_factor)
+rule deeptools_bamcoverage:
+    input:
+        bam=lambda wc: final(wc.sample)["bam"],
+        bai=lambda wc: final(wc.sample)["bai"],
+        scale=f"{W}/scale_factor/{{sample}}.txt",
+    output:
+        f"{W}/peak_calling/bedgraph/{{sample}}.bedgraph",
+    params:
+        args=" ".join(["--outFileFormat bedgraph", "--skipNAs", f"--binSize {config['normalisation_binsize']}",
+                       f"--normalizeUsing {NORM}", "--extendReads" if flag("extend_fragments") else ""]).strip(),
+    container:
+        container_path("deeptools")
+    threads: cpus("process_low")
+    resources:
+        mem_mb=mem("process_low"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        ln -sf "$(cd $R && realpath {input.bai})" $(basename {input.bai})
+        bamCoverage --bam $n {params.args} --scaleFactor $(cat $R/{input.scale}) --numberOfProcessors {threads} --outFileName {wildcards.sample}.bedgraph
+        mv {wildcards.sample}.bedgraph $R/{output}
+        """
+
+
+# PREPARE_PEAKCALLING:BEDTOOLS_SORT (prefix ${meta.id}.sorted)
+rule bedgraph_sort:
+    input:
+        lambda wc: f"{W}/peak_calling/bedgraph/{wc.sample}." + ("bedGraph" if NORM in ("Spikein", "None") else "bedgraph"),
+    output:
+        f"{BG_DIR}/{{sample}}.sorted.bedGraph",
+    container:
+        container_path("bedtools_230")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        "bedtools sort -i {input} > {output}"
+
+
+# PREPARE_PEAKCALLING:UCSC_BEDCLIP (prefix ${meta.id}.clipped)
+rule ucsc_bedclip:
+    input:
+        bg=rules.bedgraph_sort.output,
+        sizes=SIZES,
+    output:
+        f"{CLIP_DIR}/{{sample}}.clipped.bedGraph",
+    container:
+        container_path("ucsc_bedclip")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        "bedClip {input.bg} {input.sizes} {output}"
+
+
+# PREPARE_PEAKCALLING:UCSC_BEDGRAPHTOBIGWIG
+rule ucsc_bedgraphtobigwig:
+    input:
+        bg=rules.ucsc_bedclip.output,
+        sizes=SIZES,
+    output:
+        f"{BW_DIR}/{{sample}}.bigWig",
+    container:
+        container_path("ucsc_bedgraphtobigwig")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "bedGraphToBigWig {input.bg} {input.sizes} {output}"
+
+
+# =============================================================================
+# Peak calling
+# =============================================================================
+
+# SEACR_CALLPEAK_IGG / SEACR_CALLPEAK_NOIGG (ext.args "<norm> <stringent>")
+rule seacr_callpeak:
+    input:
+        bg=f"{CLIP_DIR}/{{target}}.clipped.bedGraph",
+        ctrl=lambda wc: f"{CLIP_DIR}/{control_of(wc.target)}.clipped.bedGraph" if flag("use_control") else [],
+    output:
+        f"{SEACR_DIR}/{{target}}.seacr.peaks.{config['seacr_stringent']}.bed",
+    params:
+        args=f"{config['seacr_norm']} {config['seacr_stringent']}",
+        switch=lambda wc, input: os.path.basename(input.ctrl) if flag("use_control") else gstr(config["seacr_peak_threshold"]),
+        link_ctrl=lambda wc, input: f'ln -sf "$(cd $R && realpath {input.ctrl})" {os.path.basename(input.ctrl)}'
+        if flag("use_control") else "",
+    container:
+        container_path("seacr")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bg})
+        ln -sf "$(cd $R && realpath {input.bg})" $n
+        {params.link_ctrl}
+        SEACR_1.3.sh $n {params.switch} {params.args} {wildcards.target}.seacr.peaks
+        mv {wildcards.target}.seacr.peaks.{config[seacr_stringent]}.bed $R/{output}
+        """
+
+
+def macs2_args():
+    parts = ["--nomodel --shift -75 --extsize 150 --keep-dup all ",
+             f"-p {gstr(config['macs2_pvalue'])}" if param("macs2_pvalue") else f"-q {gstr(config['macs2_qvalue'])}",
+             "" if flag("macs2_narrow_peak") else f"--broad --broad-cutoff {gstr(config['macs2_broad_cutoff'])}"]
+    return " ".join(" ".join(parts).strip().split())
+
+
+# MACS2_CALLPEAK_IGG / MACS2_CALLPEAK_NOIGG (prefix ${meta.id}.macs2)
+rule macs2_callpeak:
+    input:
+        bam=lambda wc: final(wc.target)["bam"],
+        ctrl=lambda wc: final(control_of(wc.target))["bam"] if flag("use_control") else [],
+    output:
+        peak=f"{MACS_DIR}/{{target}}.macs2_peaks.{MACS_EXT}",
+        xls=f"{MACS_DIR}/{{target}}.macs2_peaks.xls",
+        summits=f"{MACS_DIR}/{{target}}.macs2_summits.bed" if flag("macs2_narrow_peak") else [],
+    params:
+        args=macs2_args(),
+        gsize=gstr(config["macs_gsize"]),
+        ctrl=lambda wc, input: f"--control {os.path.basename(input.ctrl)}" if flag("use_control") else "",
+        link_ctrl=lambda wc, input: f'ln -sf "$(cd $R && realpath {input.ctrl})" {os.path.basename(input.ctrl)}'
+        if flag("use_control") else "",
+    container:
+        container_path("macs2")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        {params.link_ctrl}
+        macs2 callpeak {params.args} --gsize {params.gsize} --format BAMPE --name {wildcards.target}.macs2 --treatment $n {params.ctrl}
+        mv {wildcards.target}.macs2_peaks.{MACS_EXT} $R/{output.peak}
+        mv {wildcards.target}.macs2_peaks.xls $R/{output.xls}
+        if [ -n "{output.summits}" ]; then mv {wildcards.target}.macs2_summits.bed $R/{output.summits}; fi
+        """
+
+
+# PEAK_TO_BED (CUT -f 1-6, suffix .macs2.peaks)
+rule peak_to_bed:
+    input:
+        rules.macs2_callpeak.output.peak,
+    output:
+        f"{MACS_DIR}/{{target}}.macs2.peaks.cut.bed",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "cut -f 1-6 {input} > {output}"
+
+
+# AWK_EXTRACT_SUMMITS (SEACR primary; suffix .max_signal)
+rule awk_extract_summits:
+    input:
+        lambda wc: peak_files_primary(wc.target),
+    output:
+        f"{W}/peak_calling/summits/{{target}}.max_signal.awk.txt",
+    params:
+        prog=r"""'{split($6, summit, ":"); split(summit[2], region, "-"); print summit[1]"\t"region[1]"\t"region[2]}'""",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "awk {params.prog} {input} > {output}"
+
+
+# AWK_NAME_PEAK_BED (appends FILENAME, the staged primary peak file name)
+rule awk_name_peak_bed:
+    input:
+        lambda wc: peak_files_primary(wc.target),
+    output:
+        f"{W}/peak_calling/named/{{target}}.awk.bed",
+    params:
+        prog=r"""'{OFS = "\t"} {print $0, FILENAME}'""",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input})
+        ln -sf "$(cd $R && realpath {input})" $n
+        awk {params.prog} $n > {wildcards.target}.awk.bed
+        mv {wildcards.target}.awk.bed $R/{output}
+        """
+
+
+# CONSENSUS_PEAKS(_ALL):SORT (-k1,1 -k2,2n)
+rule consensus_sort:
+    input:
+        lambda wc: [f"{W}/peak_calling/named/{s}.awk.bed" for s in consensus_members(wc.cid)],
+    output:
+        f"{W}/peak_calling/consensus/{{cid}}.sort.bed",
+    container:
+        container_path("ubuntu")
+    threads: 1
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; files=""
+        mkdir -p stage && cd stage
+        for f in {input}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); files="$files $(basename $f)"; done
+        sort -T '.' -k1,1 -k2,2n $files > {wildcards.cid}.sort.bed
+        mv {wildcards.cid}.sort.bed $R/{output}
+        """
+
+
+# CONSENSUS_PEAKS(_ALL):BEDTOOLS_MERGE (prefix <id>.<caller>.consensus.peak_counts)
+rule consensus_merge:
+    input:
+        rules.consensus_sort.output,
+    output:
+        f"{CONS_DIR}/{{cid}}.{PRIMARY}.consensus.peak_counts.bed",
+    container:
+        container_path("bedtools_2310")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "bedtools merge -i {input} -c 2,3,4,5,6,7,7 -o collapse,collapse,collapse,collapse,collapse,collapse,count_distinct > {output}"
+
+
+# CONSENSUS_PEAKS(_ALL):AWK ($10 >= replicate_threshold; suffix .<caller>.consensus.peaks)
+rule consensus_filter:
+    input:
+        rules.consensus_merge.output,
+    output:
+        f"{CONS_DIR}/{{cid}}.{PRIMARY}.consensus.peaks.awk.bed",
+    params:
+        prog=f"' $10 >= {gstr(config['replicate_threshold'])} {{print $0}}'",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "awk {params.prog} {input} > {output}"
+
+
+# =============================================================================
+# Reporting
+# =============================================================================
+IGV_PALETTE = ["38,70,83", "231,111,81", "42,157,143", "244,162,97", "233,196,106"]
+
+
+def igv_files():
+    """IGV_SESSION inputs: primary/secondary peaks (only when > 1 file) and all bigWigs."""
+    prim = [peak_files_primary(s) for s in PEAK_TARGETS] if RUN["peak_calling"] else []
+    sec = [peak_files_secondary(s) for s in PEAK_TARGETS] if RUN["peak_calling"] and len(CALLERS) > 1 else []
+    prim = prim if len(prim) > 1 else []
+    sec = sec if len(sec) > 1 else []
+    bws = [f"{BW_DIR}/{s}.bigWig" for s in SAMPLES] if RUN["peak_calling"] else []
+    return prim, sec, bws
+
+
+def igv_list():
+    prim, sec, bws = igv_files()
+    names = lambda fs: sorted(os.path.basename(f) for f in fs)
+    if flag("igv_sort_by_groups"):
+        files = names(prim) + names(sec) + names(bws)
+    else:
+        files = names(bws + sec + prim)
+    colours, pos, lines = {}, 0, []
+    for f in files:
+        group = f.split("_R")[0]
+        if group not in colours:
+            colours[group] = IGV_PALETTE[pos]
+            pos = (pos + 1) % len(IGV_PALETTE)
+        lines.append(f"{f}\t{colours[group]}")
+    return "\n".join(lines).strip()
+
+
+# IGV_SESSION (publishes its inputs too: includeInputs)
+rule igv_session:
+    input:
+        fasta=FASTA,
+        fai=FAI,
+        bed=ANNOT_GZ,
+        tbi=ANNOT_GZ + ".tbi",
+        tracks=lambda wc: [f for fs in igv_files() for f in fs],
+        script=f"{SCRIPTS}/igv_files_to_session.py",
+    output:
+        xml=f"{REP}/igv/igv_session.xml",
+    params:
+        listing=igv_list(),
+        dir=f"{REP}/igv",
+    container:
+        container_path("python")
+    threads: 1
+    shell:
+        """
+        R=$PWD; mkdir -p {params.dir}; cd {params.dir}
+        for f in {input.fasta} {input.fai} {input.bed} {input.tbi} {input.tracks}; do
+            rm -f $(basename $f); cp -L "$(cd $R && realpath $f)" $(basename $f)
+        done
+        cat > exp_files.txt <<'EOF'
+{params.listing}
+EOF
+        find -L * -iname "*.gtf" -exec echo -e {{}}"\\t0,48,73" \\; > gtf.igv.txt
+        find -L * -iname "*.gff" -exec echo -e {{}}"\\t0,48,73" \\; > gff.igv.txt
+        cat exp_files.txt gff.igv.txt gtf.igv.txt > igv_files.txt
+        python $(cd $R && realpath {input.script}) igv_session.xml igv_files.txt {FASTA_NAME} $(basename {input.bed}) --path_prefix './'
+        """
+
+
+# DEEPTOOLS_COMPUTEMATRIX_GENE (scale-regions over gene bodies)
+rule dt_computematrix_gene:
+    input:
+        bw=f"{BW_DIR}/{{target}}.bigWig",
+        bed=GENE_BED,
+    output:
+        mat=f"{REP}/deeptools_heatmaps/gene/{{target}}.computeMatrix.mat.gz",
+        tab=f"{REP}/deeptools_heatmaps/gene/{{target}}.computeMatrix.vals.mat.tab",
+    params:
+        args=f"scale-regions --beforeRegionStartLength {config['dt_heatmap_gene_beforelen']} "
+             f"--regionBodyLength {config['dt_heatmap_gene_bodylen']} --afterRegionStartLength "
+             f"{config['dt_heatmap_gene_afterlen']} --skipZeros --missingDataAsZero",
+    container:
+        container_path("deeptools")
+    threads: cpus("computematrix")
+    resources:
+        mem_mb=mem("computematrix"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input.bw})" {wildcards.target}.bigWig
+        ln -sf "$(cd $R && realpath {input.bed})" {GENE_BED_NAME}
+        computeMatrix {params.args} --regionsFileName {GENE_BED_NAME} --scoreFileName {wildcards.target}.bigWig \
+            --outFileName {wildcards.target}.computeMatrix.mat.gz --outFileNameMatrix {wildcards.target}.computeMatrix.vals.mat.tab \
+            --numberOfProcessors {threads}
+        mv {wildcards.target}.computeMatrix.mat.gz $R/{output.mat}
+        mv {wildcards.target}.computeMatrix.vals.mat.tab $R/{output.tab}
+        """
+
+
+# DEEPTOOLS_PLOTHEATMAP_GENE (--sortUsing sum)
+rule dt_plotheatmap_gene:
+    input:
+        rules.dt_computematrix_gene.output.mat,
+    output:
+        pdf=f"{REP}/deeptools_heatmaps/gene/{{target}}.plotHeatmap.pdf",
+        tab=f"{REP}/deeptools_heatmaps/gene/{{target}}.plotHeatmap.mat.tab",
+    container:
+        container_path("deeptools")
+    threads: cpus("plotheatmap")
+    resources:
+        mem_mb=mem("plotheatmap"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input})" {wildcards.target}.computeMatrix.mat.gz
+        plotHeatmap --sortUsing sum --matrixFile {wildcards.target}.computeMatrix.mat.gz \
+            --outFileName {wildcards.target}.plotHeatmap.pdf --outFileNameMatrix {wildcards.target}.plotHeatmap.mat.tab
+        mv {wildcards.target}.plotHeatmap.pdf $R/{output.pdf}
+        mv {wildcards.target}.plotHeatmap.mat.tab $R/{output.tab}
+        """
+
+
+# DEEPTOOLS_COMPUTEMATRIX_PEAKS + DEEPTOOLS_PLOTHEATMAP_PEAKS (reference-point on
+# the peak summits; only when the summits file is not empty: it[-1].size() > 1)
+rule dt_heatmap_peaks:
+    input:
+        bw=f"{BW_DIR}/{{target}}.bigWig",
+        bed=lambda wc: summits(wc.target),
+    output:
+        done=f"{W}/deeptools_heatmaps/peaks/{{target}}.done",
+    params:
+        args=f"reference-point -a {config['dt_heatmap_peak_beforelen']} -b {config['dt_heatmap_peak_afterlen']} "
+             "--referencePoint center --skipZeros --missingDataAsZero",
+        heat='--sortUsing sum --startLabel "Peak Start" --endLabel "Peak End" --xAxisLabel "" --regionsLabel "Peaks"',
+        dir=f"{REP}/deeptools_heatmaps/peaks",
+    container:
+        container_path("deeptools")
+    threads: cpus("computematrix")
+    resources:
+        mem_mb=mem("computematrix"),
+    shell:
+        """
+        R=$PWD; t={wildcards.target}
+        if [ "$(wc -c < {input.bed})" -gt 1 ]; then
+            w={W}/deeptools_heatmaps/peaks/$t.work
+            rm -rf $w; mkdir -p $w $R/{params.dir} && cd $w
+            ln -sf "$(cd $R && realpath {input.bw})" $t.bigWig
+            b=$(basename {input.bed})
+            ln -sf "$(cd $R && realpath {input.bed})" $b
+            computeMatrix {params.args} --regionsFileName $b --scoreFileName $t.bigWig \
+                --outFileName $t.computeMatrix.mat.gz --outFileNameMatrix $t.computeMatrix.vals.mat.tab \
+                --numberOfProcessors {threads}
+            plotHeatmap {params.heat} --matrixFile $t.computeMatrix.mat.gz \
+                --outFileName $t.plotHeatmap.pdf --outFileNameMatrix $t.plotHeatmap.mat.tab
+            mv $t.computeMatrix.mat.gz $t.computeMatrix.vals.mat.tab $t.plotHeatmap.pdf $t.plotHeatmap.mat.tab $R/{params.dir}/
+            cd $R; rm -rf $w
+        fi
+        touch {output.done}
+        """
+
+
+# DEEPTOOLS_COMPUTEMATRIX_GENE_ALL + DEEPTOOLS_PLOTHEATMAP_GENE_ALL (id all_genes)
+rule dt_gene_all:
+    input:
+        bw=lambda wc: [f"{BW_DIR}/{s}.bigWig" for s in TARGETS],
+        bed=GENE_BED,
+    output:
+        mat=f"{REP}/deeptools_heatmaps/gene_all/all_genes.computeMatrix.mat.gz",
+        tab=f"{REP}/deeptools_heatmaps/gene_all/all_genes.computeMatrix.vals.mat.tab",
+        pdf=f"{REP}/deeptools_heatmaps/gene_all/all_genes.plotHeatmap.pdf",
+        htab=f"{REP}/deeptools_heatmaps/gene_all/all_genes.plotHeatmap.mat.tab",
+    params:
+        args=rules.dt_computematrix_gene.params.args,
+    container:
+        container_path("deeptools")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        bws=""
+        for f in {input.bw}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); bws="$bws $(basename $f)"; done
+        ln -sf "$(cd $R && realpath {input.bed})" {GENE_BED_NAME}
+        computeMatrix {params.args} --regionsFileName {GENE_BED_NAME} --scoreFileName $bws \
+            --outFileName all_genes.computeMatrix.mat.gz --outFileNameMatrix all_genes.computeMatrix.vals.mat.tab \
+            --numberOfProcessors {threads}
+        plotHeatmap --sortUsing sum --matrixFile all_genes.computeMatrix.mat.gz \
+            --outFileName all_genes.plotHeatmap.pdf --outFileNameMatrix all_genes.plotHeatmap.mat.tab
+        mv all_genes.computeMatrix.mat.gz $R/{output.mat}
+        mv all_genes.computeMatrix.vals.mat.tab $R/{output.tab}
+        mv all_genes.plotHeatmap.pdf $R/{output.pdf}
+        mv all_genes.plotHeatmap.mat.tab $R/{output.htab}
+        """
+
+
+# DEEPTOOLS_QC:DEEPTOOLS_MULTIBAMSUMMARY + PLOTCORRELATION + PLOTPCA (> 1 BAM)
+rule dt_qc_multibam:
+    input:
+        bams=lambda wc: [final(s)["bam"] for s in SAMPLES],
+        bais=lambda wc: [final(s)["bai"] for s in SAMPLES],
+    output:
+        npz=f"{REP}/deeptools_qc/all_bam.bamSummary.npz",
+        corr_pdf=f"{REP}/deeptools_qc/all_target_bams.plotCorrelation.pdf",
+        corr_tab=f"{REP}/deeptools_qc/all_target_bams.plotCorrelation.mat.tab",
+        pca_pdf=f"{REP}/deeptools_qc/all_target_bams.plotPCA.pdf",
+        pca_tab=f"{REP}/deeptools_qc/all_target_bams.plotPCA.tab",
+    params:
+        labels=" ".join(SAMPLES),
+        binsize=config["dt_qc_bam_binsize"],
+        method=config["dt_qc_corr_method"] or "spearman",
+    container:
+        container_path("deeptools")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        bams=""
+        for f in {input.bams} {input.bais}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); done
+        for f in {input.bams}; do bams="$bams $(basename $f)"; done
+        multiBamSummary bins --smartLabels --binSize {params.binsize} --labels {params.labels} --bamfiles $bams \
+            --numberOfProcessors {threads} --outFileName all_bam.bamSummary.npz
+        plotCorrelation --skipZeros --removeOutliers --corData all_bam.bamSummary.npz --corMethod {params.method} \
+            --whatToPlot heatmap --plotFile all_target_bams.plotCorrelation.pdf --outFileCorMatrix all_target_bams.plotCorrelation.mat.tab
+        plotPCA --corData all_bam.bamSummary.npz --plotFile all_target_bams.plotPCA.pdf --outFileNameData all_target_bams.plotPCA.tab
+        mv all_bam.bamSummary.npz $R/{output.npz}
+        mv all_target_bams.plotCorrelation.pdf $R/{output.corr_pdf}
+        mv all_target_bams.plotCorrelation.mat.tab $R/{output.corr_tab}
+        mv all_target_bams.plotPCA.pdf $R/{output.pca_pdf}
+        mv all_target_bams.plotPCA.tab $R/{output.pca_tab}
+        """
+
+
+# DEEPTOOLS_QC:DEEPTOOLS_PLOTFINGERPRINT (one per sample; --skipZeros)
+rule dt_plotfingerprint:
+    input:
+        bam=lambda wc: final(wc.sample)["bam"],
+        bai=lambda wc: final(wc.sample)["bai"],
+    output:
+        pdf=f"{REP}/deeptools_qc/{{sample}}.plotFingerprint.pdf",
+        raw=f"{REP}/deeptools_qc/{{sample}}.plotFingerprint.raw.txt",
+        qc=f"{REP}/deeptools_qc/{{sample}}.plotFingerprint.qcmetrics.txt",
+    container:
+        container_path("deeptools")
+    threads: cpus("process_high")
+    resources:
+        mem_mb=mem("process_high"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        ln -sf "$(cd $R && realpath {input.bai})" $n.bai
+        s={wildcards.sample}
+        plotFingerprint --skipZeros --bamfiles $n --plotFile $s.plotFingerprint.pdf \
+            --outRawCounts $s.plotFingerprint.raw.txt --outQualityMetrics $s.plotFingerprint.qcmetrics.txt \
+            --numberOfProcessors {threads}
+        mv $s.plotFingerprint.pdf $R/{output.pdf}
+        mv $s.plotFingerprint.raw.txt $R/{output.raw}
+        mv $s.plotFingerprint.qcmetrics.txt $R/{output.qc}
+        """
+
+
+# EXTRACT_FRAGMENTS:SAMTOOLS_SORT (-n, prefix ${meta.id}.sortedbyname)
+rule extract_fragments_sort:
+    input:
+        bam=lambda wc: final(wc.target)["bam"],
+    output:
+        f"{W}/fragments/{{target}}.sortedbyname.bam",
+    container:
+        container_path("samtools")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        t={wildcards.target}
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        samtools sort -n -@ {threads} -o $t.sortedbyname.bam -T $t.sortedbyname $n
+        mv $t.sortedbyname.bam $R/{output}
+        """
+
+
+# EXTRACT_FRAGMENTS:BEDTOOLS_BAMTOBED (-bedpe)
+rule extract_fragments_bamtobed:
+    input:
+        rules.extract_fragments_sort.output,
+    output:
+        f"{W}/fragments/{{target}}.bed",
+    container:
+        container_path("bedtools_2310")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        "bedtools bamtobed -bedpe -i {input} > {output}"
+
+
+# EXTRACT_FRAGMENTS:AWK (same chromosome, fragment < 1000 bp) + EXTRACT_FRAGMENTS:CUT
+# (-f 1,2,6 | sort -k1,1 -k2,2n -k3,3n, suffix .frags)
+rule extract_fragments_awk_cut:
+    input:
+        rules.extract_fragments_bamtobed.output,
+    output:
+        filt=f"{W}/fragments/{{target}}.filt.awk.bed",
+        frags=f"{FRAG_DIR}/{{target}}.frags.cut.bed",
+    params:
+        prog=r"""'$1==$4 && $6-$2 < 1000 {print $0}'""",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        awk {params.prog} {input} > {output.filt}
+        mkdir -p sorttmp
+        cut -f 1,2,6 {output.filt} | sort -T sorttmp -k1,1 -k2,2n -k3,3n > {output.frags}
+        """
+
+
+# PEAK_QC:PEAK_FRIP (fragments in peaks x 2 / mapped reads of the final flagstat)
+rule peak_frip:
+    input:
+        peaks=lambda wc: peak_files_primary(wc.target),
+        frags=f"{FRAG_DIR}/{{target}}.frags.cut.bed",
+        flagstat=lambda wc: final(wc.target)["flagstat"] or [],
+        header=f"{ASSETS}/multiqc/frip_score_header.txt",
+    output:
+        f"{W}/peak_qc/frip/{{target}}_mqc.tsv",
+    params:
+        overlap=gstr(config["min_frip_overlap"]),
+    container:
+        container_path("bedtools_2311")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shell:
+        r"""
+        READS_IN_PEAKS=$(bedtools intersect -a {input.frags} -b {input.peaks} -bed -c -f {params.overlap} |  awk -F '\t' '{{sum += $NF}} END {{print sum * 2}}')
+        grep -m 1 'mapped (' {input.flagstat} | awk -v a="$READS_IN_PEAKS" -v OFS='\t' '{{print "Peak FRiP Score", a/$1}}' | cat {input.header} - > {output}
+        """
+
+
+# PEAK_QC:PRIMARY_PEAK_COUNTS / CONSENSUS_PEAK_COUNTS
+rule peak_counts:
+    input:
+        bed=lambda wc: peak_files_primary(wc.id) if wc.kind == "count"
+        else f"{CONS_DIR}/{wc.id}.{PRIMARY}.consensus.peaks.awk.bed",
+        header=lambda wc: f"{ASSETS}/multiqc/peak_counts_header.txt" if wc.kind == "count"
+        else f"{ASSETS}/multiqc/peak_counts_consensus_header.txt",
+    output:
+        f"{W}/peak_qc/{{kind}}/{{id}}_mqc.tsv",
+    wildcard_constraints:
+        kind="count|count_consensus",
+    container:
+        container_path("bedtools_2311")
+    threads: cpus("process_low")
+    resources:
+        mem_mb=mem("process_low"),
+    shell:
+        r"""
+        cat {input.bed} | wc -l | awk -v OFS='\t' '{{ print "Peak Count", $1 }}' | cat {input.header} - > {output}
+        """
+
+
+# PEAK_QC:CUT_CALC_REPROD (-f 1,2,3,6, suffix .repro)
+rule cut_calc_reprod:
+    input:
+        f"{W}/peak_calling/named/{{target}}.awk.bed",
+    output:
+        f"{W}/peak_qc/reprod_cut/{{target}}.repro.cut.bed",
+    container:
+        container_path("ubuntu")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        "cut -f 1,2,3,6 {input} > {output}"
+
+
+def reprod_others(s):
+    g = SAMPLES[s]["group"]
+    return [f"{W}/peak_qc/reprod_cut/{o}.repro.cut.bed" for o in reprod_groups()[g] if o != s]
+
+
+# PEAK_QC:BEDTOOLS_INTERSECT (-C -sorted -f min_peak_overlap; id = file name up to the first dot)
+rule peak_reprod_intersect:
+    input:
+        a=f"{W}/peak_qc/reprod_cut/{{target}}.repro.cut.bed",
+        b=lambda wc: reprod_others(wc.target),
+    output:
+        f"{W}/peak_qc/reprod/{{target}}.bed",
+    params:
+        overlap=gstr(config["min_peak_overlap"]),
+    container:
+        container_path("bedtools_230")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        ln -sf "$(cd $R && realpath {input.a})" $(basename {input.a})
+        bs=""
+        for f in {input.b}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); bs="$bs $(basename $f)"; done
+        bedtools intersect -a $(basename {input.a}) -b $bs -C -sorted -f {params.overlap} > {wildcards.target}.bed
+        mv {wildcards.target}.bed $R/{output}
+        """
+
+
+# PEAK_QC:CALCULATE_PEAK_REPROD (bin/peak_reproducibility.py)
+rule peak_reprod_calc:
+    input:
+        bed=rules.peak_reprod_intersect.output,
+        header=f"{ASSETS}/multiqc/peak_reprod_header.txt",
+        script=f"{SCRIPTS}/peak_reproducibility.py",
+    output:
+        f"{W}/peak_qc/reprod/{{target}}_mqc.tsv",
+    container:
+        container_path("python_report")
+    threads: cpus("process_medium")
+    resources:
+        mem_mb=mem("process_medium"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        t={wildcards.target}
+        ln -sf "$(cd $R && realpath {input.bed})" $t.bed
+        python $(cd $R && realpath {input.script}) --sample_id $t --intersect $t.bed --threads {threads} --outpath .
+        cat $(cd $R && realpath {input.header}) *peak_repro.tsv > ${{t}}_mqc.tsv
+        mv ${{t}}_mqc.tsv $R/{output}
+        """
+
+
+# PEAK_QC:PLOT_CONSENSUS_PEAKS (--peaks "*.peaks.bed": nf-core stages the
+# *.consensus.peak_counts.bed files, which the glob does not match)
+rule plot_consensus_peaks:
+    input:
+        beds=lambda wc: [f"{CONS_DIR}/{c}.{PRIMARY}.consensus.peak_counts.bed" for c in sorted(consensus_ids())],
+        script=f"{SCRIPTS}/plot_consensus_peaks.py",
+    output:
+        done=f"{W}/peak_qc/plot_consensus.done",
+    params:
+        dir=f"{REP}/consensus_upset_plots",
+    container:
+        container_path("python_report")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shell:
+        """
+        R=$PWD; w={W}/peak_qc/plot_consensus.work
+        rm -rf $w; mkdir -p $w && cd $w
+        for f in {input.beds}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); done
+        python $(cd $R && realpath {input.script}) --peaks "*.peaks.bed" --outpath .
+        if ls *.pdf >/dev/null 2>&1; then mkdir -p $R/{params.dir} && mv *.pdf $R/{params.dir}/; fi
+        cd $R; rm -rf $w
+        touch {output.done}
+        """
+
+
+# SAMTOOLS_CUSTOMVIEW (fragment lengths of target BAMs)
+rule samtools_customview:
+    input:
+        bam=lambda wc: final(wc.target)["bam"],
+        bai=lambda wc: final(wc.target)["bai"],
+    output:
+        f"{FRAG_DIR}/{{target}}.frags.len.txt",
+    params:
+        args2=r"""awk -F'\t' 'function abs(x){return ((x < 0.0) ? -x : x)} {print abs($9)}' | sort -T '.' | uniq -c | awk -v OFS="\t" '{print $2, $1/2}'""",
+    container:
+        container_path("samtools_customview")
+    threads: cpus("process_low")
+    resources:
+        mem_mb=mem("process_low"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        n=$(basename {input.bam})
+        ln -sf "$(cd $R && realpath {input.bam})" $n
+        ln -sf "$(cd $R && realpath {input.bai})" $n.bai
+        samtools view -F 0x04 -@ {threads} $n | {params.args2} > {wildcards.target}.frags.len.txt
+        mv {wildcards.target}.frags.len.txt $R/{output}
+        """
+
+
+# FRAG_LEN_HIST (bin/calc_frag_hist.py)
+rule frag_len_hist:
+    input:
+        lens=lambda wc: [f"{FRAG_DIR}/{s}.frags.len.txt" for s in TARGETS],
+        header=f"{ASSETS}/multiqc/frag_len_header.txt",
+        script=f"{SCRIPTS}/calc_frag_hist.py",
+    output:
+        f"{W}/frag_len/frag_len_mqc.yml",
+    container:
+        container_path("python_report")
+    threads: cpus("frag_len_hist")
+    resources:
+        mem_mb=mem("frag_len_hist"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        R=$PWD; mkdir -p stage && cd stage
+        for f in {input.lens}; do ln -sf "$(cd $R && realpath $f)" $(basename $f); done
+        python $(cd $R && realpath {input.script}) --frag_path "*len.txt" --output frag_len_hist.txt
+        if [ -f "frag_len_hist.txt" ]; then
+            cat $(cd $R && realpath {input.header}) frag_len_hist.txt > $R/{output}
+        fi
+        """
+
+
+# =============================================================================
+# CUSTOM_DUMPSOFTWAREVERSIONS + MULTIQC
+# =============================================================================
+VERSIONS_MQC = f"{W}/multiqc/versions/software_versions_mqc.yml"
+VERSIONS_UNIQUE_MQC = f"{W}/multiqc/versions/software_versions_unique_mqc.yml"
+
+
+def versions_inputs(wc):
+    own = {VERSIONS_YML}
+    return [f for f in all_outputs(wc) if f not in own and not str(f).startswith(f"{REP}/multiqc/")]
+
+
+localrules:
+    software_versions,
+
+
+# CUSTOM_DUMPSOFTWAREVERSIONS (config/versions.yaml maps nf-core processes to
+# the port rules that run them; version commands run in each rule's image)
+rule software_versions:
+    input:
+        versions_inputs,
+    output:
+        yml=VERSIONS_YML,
+        local=f"{O}/pipeline_info/local_versions.yml",
+        mqc=VERSIONS_MQC,
+        mqc_unique=VERSIONS_UNIQUE_MQC,
+    run:
+        sys.path.insert(0, os.path.join(workflow.basedir, "scripts"))
+        from software_versions import collect, dag_jobs, write_cutandrun_dump
+
+        table = os.path.join(workflow.basedir, "config/versions.yaml")
+        versions = collect(table, dag_jobs(workflow, input), globals(), yaml_numbers=False)
+        write_cutandrun_dump(versions, "nf-core/cutandrun", "3.2.2", output, container_path("multiqc"),
+                             os.path.join(workflow.basedir, "scripts/dump_software_versions.py"))
+
+
+def multiqc_inputs(wc):
+    st = [f for s in SAMPLES for f in final_stats(s)] if RUN["alignment"] else []
+    d = dict(
+        versions=[VERSIONS_MQC, VERSIONS_UNIQUE_MQC],
+        fastqc=[f"{FASTQC_DIR}/{s}{m}_fastqc.zip" for s in SAMPLES for m in ("_1", "_2")]
+        if RUN["trim_galore_fastqc"] and not flag("skip_fastqc") else [],
+        trim_zip=[f"{TRIM_DIR}/fastqc/{s}{m}.trimmed_fastqc.zip" for s in SAMPLES for m in ("_1", "_2")]
+        if RUN["trim_galore_fastqc"] and not flag("skip_trimming") else [],
+        trim_log=[f"{TRIM_DIR}/{s}{m}.fastq.gz_trimming_report.txt" for s in SAMPLES for m in ("_1", "_2")]
+        if RUN["trim_galore_fastqc"] and not flag("skip_trimming") else [],
+        bt2=[f"{T_LOG}/{s}.bowtie2.log" for s in SAMPLES] if RUN["alignment"] else [],
+        bt2_spikein=[f"{S_LOG}/{s}.spikein.bowtie2.log" for s in SAMPLES] if RUN["alignment"] and SPIKEIN else [],
+        stats=[f for f in st if f.endswith(".stats")],
+        flagstat=[f for f in st if f.endswith(".flagstat")],
+        idxstats=[f for f in st if f.endswith(".idxstats")],
+        markdup=[f"{W}/02_alignment/markdup/{s}.target.markdup.MarkDuplicates.metrics.txt" for s in SAMPLES]
+        if RUN["alignment"] and RUN["mark_dups"] else [],
+        preseq=[f"{REP}/preseq/{s}.lc_extrap.txt" for s in SAMPLES if preseq_ok(s)]
+        if RUN["alignment"] and RUN["preseq"] else [],
+        deeptools=[], peak_count=[], peak_frip=[], peak_count_consensus=[], peak_reprod=[], frag_len=[],
+        linear=[f"{LIN_RAW}/{s}.target.linear_dedup_mqc.tsv" for s in SAMPLES if processes_target(s)]
+        if RUN["alignment"] and RUN["remove_linear_dups"] else [],
+    )
+    if RUN["reporting"]:
+        if RUN["deeptools_qc"]:
+            if len(SAMPLES) > 1:
+                d["deeptools"] += [f"{REP}/deeptools_qc/all_target_bams.plotCorrelation.mat.tab",
+                                   f"{REP}/deeptools_qc/all_target_bams.plotPCA.tab"]
+            d["deeptools"] += [f"{REP}/deeptools_qc/{s}.plotFingerprint.raw.txt" for s in SAMPLES]
+        if RUN["peak_qc"] and RUN["peak_calling"]:
+            d["peak_count"] = [f"{W}/peak_qc/count/{s}_mqc.tsv" for s in PEAK_TARGETS]
+            d["peak_frip"] = [f"{W}/peak_qc/frip/{s}_mqc.tsv" for s in frip_targets()]
+            d["peak_count_consensus"] = [f"{W}/peak_qc/count_consensus/{c}_mqc.tsv" for c in consensus_ids()]
+            d["peak_reprod"] = [f"{W}/peak_qc/reprod/{s}_mqc.tsv" for m in reprod_groups().values() for s in m]
+        if TARGETS:
+            d["frag_len"] = [f"{W}/frag_len/frag_len_mqc.yml"]
+    return d
+
+
+MQC_DIRS = dict(versions="software_versions", fastqc="fastqc", trim_zip="trimgalore/fastqc",
+                trim_log="trimgalore", bt2="bowtie2", bt2_spikein="bowtie2_spikein", stats="samtools/stats",
+                flagstat="samtools/flagstat", idxstats="samtools/idxstats", markdup="picard/markduplicates",
+                preseq="preseq", deeptools="deeptools", peak_count="peak_metrics/peak_count",
+                peak_frip="peak_metrics/peak_frip", peak_count_consensus="peak_metrics/peak_count_consensus",
+                peak_reprod="peak_metrics/peak_reprod_perc", frag_len="frag_len", linear="linear_duplicates")
+
+
+def multiqc_stage_cmd(wc):
+    lines = []
+    for key, files in multiqc_inputs(wc).items():
+        if not files:
+            continue
+        d = MQC_DIRS[key]
+        lines.append(f"mkdir -p stage/{d}")
+        for f in files:
+            lines.append(f'ln -sf "$(realpath {f})" stage/{d}/{os.path.basename(f)}')
+    return "\n".join(lines)
+
+
+# MULTIQC (-v; workflow_summary_mqc.yml is Nextflow run metadata, not produced)
+rule multiqc:
+    input:
+        unpack(multiqc_inputs),
+        config=f"{ASSETS}/multiqc_config.yml",
+        extra=param("multiqc_config") or [],
+    output:
+        report=f"{REP}/multiqc/multiqc_report.html",
+        data=directory(f"{REP}/multiqc/multiqc_data"),
+        plots=directory(f"{REP}/multiqc/multiqc_plots"),
+    params:
+        stage=multiqc_stage_cmd,
+        args=f"-v --title \"{config['multiqc_title']}\"" if param("multiqc_title") else "-v",
+        custom=f"--config {os.path.abspath(config['multiqc_config'])}" if param("multiqc_config") else "",
+    container:
+        container_path("multiqc")
+    threads: cpus("process_single")
+    resources:
+        mem_mb=mem("process_single"),
+    shadow:
+        "minimal"
+    shell:
+        """
+        mkdir -p stage
+        ln -sf "$(realpath {input.config})" stage/multiqc_config.yml
+        {params.stage}
+        cd stage
+        multiqc -f {params.args} {params.custom} .
+        cd ..
+        mv stage/multiqc_report.html {output.report}
+        mv stage/multiqc_data {output.data}
+        if [ -d stage/multiqc_plots ]; then mv stage/multiqc_plots {output.plots}; else mkdir -p {output.plots}; fi
+        """

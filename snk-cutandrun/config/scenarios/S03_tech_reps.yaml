@@ -1,0 +1,6 @@
+# conf/test_tech_reps.config: CAT_FASTQ of technical replicates, save_merged_fastq
+input: "config/samplesheet_tech_reps_local.csv"
+save_merged_fastq: true
+remove_linear_duplicates: false
+remove_mitochondrial_reads: false
+mito_name: ""

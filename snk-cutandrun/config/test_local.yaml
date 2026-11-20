@@ -1,0 +1,19 @@
+# test.yaml with pre-downloaded inputs (Rorqual compute nodes are offline).
+# snakemake --cores 2 --sdm apptainer --configfile config/test_local.yaml
+input: "config/samplesheet_local.csv"
+outdir: "results_test"
+fasta: "/scratch/andygg98/cutandrun_testdata/ref/hg38-chr20.fa.gz"
+bowtie2: "/scratch/andygg98/cutandrun_testdata/ref/hg38-chr20-bowtie2.tar.gz"
+gtf: "/scratch/andygg98/cutandrun_testdata/ref/hg38-chr20-genes.gtf.gz"
+gene_bed: "/scratch/andygg98/cutandrun_testdata/ref/hg38-chr20-genes.bed.gz"
+blacklist: "assets/blacklists/hg38-blacklist.bed"
+spikein_fasta: "/scratch/andygg98/cutandrun_testdata/ref/e_coli_U00096_3.fa.gz"
+spikein_bowtie2: "/scratch/andygg98/cutandrun_testdata/ref/e_coli_U00096_3.tar.gz"
+mito_name: "chrM"
+remove_linear_duplicates: true
+remove_mitochondrial_reads: true
+config_profile_name: "Test profile"
+config_profile_description: "Minimal test dataset to check pipeline function"
+max_cpus: 2
+max_memory: "6.GB"
+max_time: "6.h"

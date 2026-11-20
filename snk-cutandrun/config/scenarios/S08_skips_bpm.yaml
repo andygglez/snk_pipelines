@@ -1,0 +1,10 @@
+# BPM normalisation; skip trimming/FastQC/IGV/heatmaps/deepTools QC; igv_sort_by_groups false
+input: "config/samplesheet_all_small_local.csv"
+normalisation_mode: "BPM"
+skip_trimming: true
+skip_fastqc: true
+skip_igv: false
+igv_sort_by_groups: false
+skip_heatmaps: true
+skip_dt_qc: true
+skip_preseq: true

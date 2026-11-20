@@ -1,0 +1,8 @@
+# conf/test_no_control.config + tests: --peakcaller seacr,macs2 --skip_removeduplicates
+input: "config/samplesheet_noigg_small_local.csv"
+use_control: false
+peakcaller: "seacr,macs2"
+skip_removeduplicates: true
+remove_linear_duplicates: false
+remove_mitochondrial_reads: false
+mito_name: ""

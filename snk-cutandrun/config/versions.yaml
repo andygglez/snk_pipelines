@@ -1,0 +1,630 @@
+# nf-core process (full name) -> port rules (regexes), optional `when` (Python,
+# Snakefile names + any_wc()), and the version commands of its nf-core module
+# (run in the image of the matching rule). Only the processes whose versions
+# workflows/cutandrun.nf mixes into ch_software_versions are listed (not:
+# SAMPLESHEET_CHECK, ANNOTATION_BEDTOOLS_SORT, SPIKEIN_CHROMSIZES,
+# EXTRACT_BT2_SPIKEIN_META, IGV_SESSION, DEEPTOOLS_*_GENE_ALL, EXTRACT_FRAGMENTS,
+# MULTIQC). Read by the software_versions rule.
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_FLAGSTAT:
+  rules:
+  - align_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - align_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_STATS:
+  rules:
+  - align_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_INDEX:
+  rules:
+  - align_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_SORT:
+  rules:
+  - align_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN:BAM_STATS_SAMTOOLS:SAMTOOLS_FLAGSTAT:
+  rules:
+  - spikein_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - spikein_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN:BAM_STATS_SAMTOOLS:SAMTOOLS_STATS:
+  rules:
+  - spikein_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN:SAMTOOLS_INDEX:
+  rules:
+  - spikein_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BAM_SORT_STATS_SAMTOOLS_SPIKEIN:SAMTOOLS_SORT:
+  rules:
+  - spikein_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BOWTIE2_SPIKEIN_ALIGN:
+  rules:
+  - bowtie2_spikein_align
+  tools:
+  - - bowtie2
+    - echo $(bowtie2 --version 2>&1) | sed 's/^.*bowtie2-align-s version //; s/ .*$//'
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+  - - pigz
+    - pigz --version 2>&1 | sed 's/pigz //g'
+NFCORE_CUTANDRUN:CUTANDRUN:ALIGN_BOWTIE2:BOWTIE2_TARGET_ALIGN:
+  rules:
+  - bowtie2_target_align
+  tools:
+  - - bowtie2
+    - echo $(bowtie2 --version 2>&1) | sed 's/^.*bowtie2-align-s version //; s/ .*$//'
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+  - - pigz
+    - pigz --version 2>&1 | sed 's/pigz //g'
+NFCORE_CUTANDRUN:CUTANDRUN:AWK_EXTRACT_SUMMITS:
+  rules:
+  - awk_extract_summits
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+NFCORE_CUTANDRUN:CUTANDRUN:AWK_NAME_PEAK_BED:
+  rules:
+  - awk_name_peak_bed
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+NFCORE_CUTANDRUN:CUTANDRUN:CAT_FASTQ:
+  rules:
+  - cat_fastq
+  tools:
+  - - cat
+    - echo $(cat --version 2>&1) | sed 's/^.*coreutils) //; s/ .*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS:AWK:
+  rules:
+  - consensus_filter
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+  when: not RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS:BEDTOOLS_MERGE:
+  rules:
+  - consensus_merge
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  when: not RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS:SORT:
+  rules:
+  - consensus_sort
+  tools:
+  - - sort
+    - sort --version | head -n 1 | awk '{print $4;}'
+  when: not RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS_ALL:AWK:
+  rules:
+  - consensus_filter
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+  when: RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS_ALL:BEDTOOLS_MERGE:
+  rules:
+  - consensus_merge
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  when: RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:CONSENSUS_PEAKS_ALL:SORT:
+  rules:
+  - consensus_sort
+  tools:
+  - - sort
+    - sort --version | head -n 1 | awk '{print $4;}'
+  when: RUN['consensus_all']
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_FLAGSTAT:
+  rules:
+  - linear_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - linear_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_STATS:
+  rules:
+  - linear_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_INDEX:
+  rules:
+  - linear_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_SORT:
+  rules:
+  - linear_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:BEDTOOLS_BAMTOBED:
+  rules:
+  - linear_bamtobed
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:FIND_UNIQUE_READS:
+  rules:
+  - find_unique_reads
+  tools:
+  - - python
+    - python --version | grep -E -o "([0-9]{1,}\.)+[0-9]{1,}"
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:SAMTOOLS_SORT:
+  rules:
+  - linear_sort
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_LINEAR:SAMTOOLS_VIEW:
+  rules:
+  - linear_view
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_FLAGSTAT:
+  rules:
+  - dedup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - dedup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_STATS:
+  rules:
+  - dedup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_INDEX:
+  rules:
+  - dedup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_SORT:
+  rules:
+  - dedup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:DEDUPLICATE_PICARD:PICARD_MARKDUPLICATES:
+  rules:
+  - picard_dedup
+  tools:
+  - - picard
+    - 'echo $(picard MarkDuplicates --version 2>&1) | grep -o ''Version:.*'' | cut -f2- -d:'
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_COMPUTEMATRIX_GENE:
+  rules:
+  - dt_computematrix_gene
+  tools:
+  - - deeptools
+    - computeMatrix --version | sed -e "s/computeMatrix //g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_COMPUTEMATRIX_PEAKS:
+  rules:
+  - dt_heatmap_peaks
+  tools:
+  - - deeptools
+    - computeMatrix --version | sed -e "s/computeMatrix //g"
+  when: peaks_heatmap_ran()
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_PLOTHEATMAP_GENE:
+  rules:
+  - dt_plotheatmap_gene
+  tools:
+  - - deeptools
+    - plotHeatmap --version | sed -e "s/plotHeatmap //g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_PLOTHEATMAP_PEAKS:
+  rules:
+  - dt_heatmap_peaks
+  tools:
+  - - deeptools
+    - plotHeatmap --version | sed -e "s/plotHeatmap //g"
+  when: peaks_heatmap_ran()
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_QC:DEEPTOOLS_MULTIBAMSUMMARY:
+  rules:
+  - dt_qc_multibam
+  tools:
+  - - deeptools
+    - multiBamSummary --version | sed -e "s/multiBamSummary //g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_QC:DEEPTOOLS_PLOTCORRELATION:
+  rules:
+  - dt_qc_multibam
+  tools:
+  - - deeptools
+    - plotCorrelation --version | sed -e "s/plotCorrelation //g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_QC:DEEPTOOLS_PLOTFINGERPRINT:
+  rules:
+  - dt_plotfingerprint
+  tools:
+  - - deeptools
+    - plotFingerprint --version | sed -e "s/plotFingerprint //g"
+NFCORE_CUTANDRUN:CUTANDRUN:DEEPTOOLS_QC:DEEPTOOLS_PLOTPCA:
+  rules:
+  - dt_qc_multibam
+  tools:
+  - - deeptools
+    - plotPCA --version | sed -e "s/plotPCA //g"
+NFCORE_CUTANDRUN:CUTANDRUN:EXTRACT_BT2_TARGET_META:AWK_SCRIPT:
+  rules:
+  - extract_bt2_meta
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+  when: any_wc('which', 'target')
+NFCORE_CUTANDRUN:CUTANDRUN:EXTRACT_PICARD_DUP_META:AWK:
+  rules:
+  - extract_picard_dup_meta
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+NFCORE_CUTANDRUN:CUTANDRUN:FASTQC_TRIMGALORE:FASTQC:
+  rules:
+  - fastqc
+  tools:
+  - - fastqc
+    - fastqc --version | sed -e "s/FastQC v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:FASTQC_TRIMGALORE:TRIMGALORE:
+  rules:
+  - trimgalore
+  tools:
+  - - trim_galore
+    - echo $(trim_galore --version 2>&1) | sed 's/^.*version //; s/Last.*$//'
+  - - cutadapt
+    - cutadapt --version
+NFCORE_CUTANDRUN:CUTANDRUN:FILTER_READS:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - filter_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:FILTER_READS:SAMTOOLS_INDEX:
+  rules:
+  - filter_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:FILTER_READS:SAMTOOLS_SORT:
+  rules:
+  - filter_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:FILTER_READS:SAMTOOLS_VIEW:
+  rules:
+  - filter_reads_view
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:FRAG_LEN_HIST:
+  rules:
+  - frag_len_hist
+  tools:
+  - - python
+    - python --version | grep -E -o "([0-9]{1,}\.)+[0-9]{1,}"
+  - - numpy
+    - python -c 'import numpy; print(numpy.__version__)'
+  - - pandas
+    - python -c 'import pandas; print(pandas.__version__)'
+  - - seaborn
+    - python -c 'import seaborn; print(seaborn.__version__)'
+NFCORE_CUTANDRUN:CUTANDRUN:MACS2_CALLPEAK_IGG:
+  rules:
+  - macs2_callpeak
+  tools:
+  - - macs2
+    - macs2 --version | sed -e "s/macs2 //g"
+  when: flag('use_control')
+NFCORE_CUTANDRUN:CUTANDRUN:MACS2_CALLPEAK_NOIGG:
+  rules:
+  - macs2_callpeak
+  tools:
+  - - macs2
+    - macs2 --version | sed -e "s/macs2 //g"
+  when: not flag('use_control')
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_FLAGSTAT:
+  rules:
+  - markdup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_IDXSTATS:
+  rules:
+  - markdup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS:BAM_STATS_SAMTOOLS:SAMTOOLS_STATS:
+  rules:
+  - markdup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_INDEX:
+  rules:
+  - markdup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:BAM_SORT_STATS_SAMTOOLS:SAMTOOLS_SORT:
+  rules:
+  - markdup_sort_stats
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:MARK_DUPLICATES_PICARD:PICARD_MARKDUPLICATES:
+  rules:
+  - picard_markduplicates
+  tools:
+  - - picard
+    - 'echo $(picard MarkDuplicates --version 2>&1) | grep -o ''Version:.*'' | cut -f2- -d:'
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:BEDTOOLS_INTERSECT:
+  rules:
+  - peak_reprod_intersect
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:CALCULATE_PEAK_REPROD:
+  rules:
+  - peak_reprod_calc
+  tools:
+  - - python
+    - python --version | grep -E -o "([0-9]{1,}\.)+[0-9]{1,}"
+  - - dask
+    - python -c 'import dask; print(dask.__version__)'
+  - - numpy
+    - python -c 'import numpy; print(numpy.__version__)'
+  - - pandas
+    - python -c 'import pandas; print(pandas.__version__)'
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:CONSENSUS_PEAK_COUNTS:
+  rules:
+  - peak_counts
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  when: any_wc('kind', 'count_consensus')
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:CUT_CALC_REPROD:
+  rules:
+  - cut_calc_reprod
+  tools:
+  - - cut
+    - cut --version | head -n 1 | awk '{print $4;}'
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:PEAK_FRIP:
+  rules:
+  - peak_frip
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:PLOT_CONSENSUS_PEAKS:
+  rules:
+  - plot_consensus_peaks
+  tools:
+  - - python
+    - python --version | grep -E -o "([0-9]{1,}\.)+[0-9]{1,}"
+  - - numpy
+    - python -c 'import numpy; print(numpy.__version__)'
+  - - pandas
+    - python -c 'import pandas; print(pandas.__version__)'
+  - - upsetplot
+    - python -c 'import upsetplot; print(upsetplot.__version__)'
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_QC:PRIMARY_PEAK_COUNTS:
+  rules:
+  - peak_counts
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  when: any_wc('kind', 'count')
+NFCORE_CUTANDRUN:CUTANDRUN:PEAK_TO_BED:
+  rules:
+  - peak_to_bed
+  tools:
+  - - cut
+    - cut --version | head -n 1 | awk '{print $4;}'
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BLACKLIST_AWK:
+  rules:
+  - blacklist_awk
+  tools:
+  - - awk
+    - awk -Wversion 2>/dev/null | head -n 1 | awk '{split($0,a,","); print a[1];}' | egrep -o "([0-9]{1,}\.)+[0-9]{1,}"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BLACKLIST_BEDTOOLS_COMPLEMENT:
+  rules:
+  - blacklist_bedtools_complement
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BLACKLIST_BEDTOOLS_INTERSECT:
+  rules:
+  - blacklist_bedtools_intersect
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BLACKLIST_BEDTOOLS_SORT:
+  rules:
+  - blacklist_bedtools_sort
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BOWTIE2_BUILD_SPIKEIN:
+  rules:
+  - bowtie2_build_spikein
+  tools:
+  - - bowtie2
+    - echo $(bowtie2 --version 2>&1) | sed 's/^.*bowtie2-align-s version //; s/ .*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:BOWTIE2_BUILD_TARGET:
+  rules:
+  - bowtie2_build_target
+  tools:
+  - - bowtie2
+    - echo $(bowtie2 --version 2>&1) | sed 's/^.*bowtie2-align-s version //; s/ .*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:GTF2BED:
+  rules:
+  - gtf2bed
+  tools:
+  - - perl
+    - echo $(perl --version 2>&1) | sed 's/.*v\(.*\)) built.*/\1/'
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:GUNZIP_BED:
+  rules:
+  - gunzip
+  tools:
+  - - gunzip
+    - echo $(gunzip --version 2>&1) | sed 's/^.*(gzip) //; s/ Copyright.*$//'
+  when: any_wc('name', GENE_BED_NAME)
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:GUNZIP_FASTA:
+  rules:
+  - gunzip
+  tools:
+  - - gunzip
+    - echo $(gunzip --version 2>&1) | sed 's/^.*(gzip) //; s/ Copyright.*$//'
+  when: any_wc('name', FASTA_NAME)
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:GUNZIP_GTF:
+  rules:
+  - gunzip
+  tools:
+  - - gunzip
+    - echo $(gunzip --version 2>&1) | sed 's/^.*(gzip) //; s/ Copyright.*$//'
+  when: any_wc('name', os.path.basename(GTF))
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:GUNZIP_SPIKEIN_FASTA:
+  rules:
+  - gunzip
+  tools:
+  - - gunzip
+    - echo $(gunzip --version 2>&1) | sed 's/^.*(gzip) //; s/ Copyright.*$//'
+  when: any_wc('name', SPK_FASTA_NAME)
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:SAMTOOLS_FAIDX:
+  rules:
+  - samtools_faidx
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:TABIX_BGZIPTABIX:
+  rules:
+  - tabix_bgziptabix
+  tools:
+  - - tabix
+    - 'echo $(tabix -h 2>&1) | sed ''s/^.*Version: //; s/ .*$//'''
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:TARGET_CHROMSIZES:
+  rules:
+  - chromsizes
+  tools:
+  - - getchromsizes
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+  when: any_wc('fa', FASTA_NAME)
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:UNTAR_INDEX_SPIKEIN:
+  rules:
+  - untar_index
+  tools:
+  - - untar
+    - echo $(tar --version 2>&1) | sed 's/^.*(GNU tar) //; s/ Copyright.*$//'
+  when: SPIKEIN and any_wc('name', os.path.basename(BT2_SPK_INDEX))
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_GENOME:UNTAR_INDEX_TARGET:
+  rules:
+  - untar_index
+  tools:
+  - - untar
+    - echo $(tar --version 2>&1) | sed 's/^.*(GNU tar) //; s/ Copyright.*$//'
+  when: any_wc('name', os.path.basename(BT2_INDEX))
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_PEAKCALLING:BEDTOOLS_GENOMECOV:
+  rules:
+  - bedtools_genomecov
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_PEAKCALLING:BEDTOOLS_SORT:
+  rules:
+  - bedgraph_sort
+  tools:
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_PEAKCALLING:DEEPTOOLS_BAMCOVERAGE:
+  rules:
+  - deeptools_bamcoverage
+  tools:
+  - - deeptools
+    - bamCoverage --version | sed -e "s/bamCoverage //g"
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_PEAKCALLING:UCSC_BEDCLIP:
+  rules:
+  - ucsc_bedclip
+  tools:
+  - - ucsc
+    - echo 377
+NFCORE_CUTANDRUN:CUTANDRUN:PREPARE_PEAKCALLING:UCSC_BEDGRAPHTOBIGWIG:
+  rules:
+  - ucsc_bedgraphtobigwig
+  tools:
+  - - ucsc
+    - echo 445
+NFCORE_CUTANDRUN:CUTANDRUN:PRESEQ_LCEXTRAP:
+  rules:
+  - preseq
+  tools:
+  - - preseq
+    - 'echo $(preseq 2>&1) | sed ''s/^.*Version: //; s/Usage:.*$//'''
+  when: preseq_reported()
+NFCORE_CUTANDRUN:CUTANDRUN:SAMTOOLS_CUSTOMVIEW:
+  rules:
+  - samtools_customview
+  tools:
+  - - samtools
+    - echo $(samtools --version 2>&1) | sed 's/^.*samtools //; s/Using.*$//'
+NFCORE_CUTANDRUN:CUTANDRUN:SEACR_CALLPEAK_IGG:
+  rules:
+  - seacr_callpeak
+  tools:
+  - - seacr
+    - echo 1.3
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  - - r-base
+    - echo $(R --version 2>&1) | sed 's/^.*R version //; s/ .*$//'
+  when: flag('use_control')
+NFCORE_CUTANDRUN:CUTANDRUN:SEACR_CALLPEAK_NOIGG:
+  rules:
+  - seacr_callpeak
+  tools:
+  - - seacr
+    - echo 1.3
+  - - bedtools
+    - bedtools --version | sed -e "s/bedtools v//g"
+  - - r-base
+    - echo $(R --version 2>&1) | sed 's/^.*R version //; s/ .*$//'
+  when: not flag('use_control')

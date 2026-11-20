@@ -1,0 +1,3 @@
+# tests: --skip_reporting; linear dedup on targets as well
+skip_reporting: true
+dedup_target_reads: true

@@ -1,0 +1,3 @@
+# tests: --only_preqc --save_trimmed
+only_preqc: true
+save_trimmed: true

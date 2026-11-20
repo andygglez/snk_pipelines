@@ -1,0 +1,8 @@
+# normalisation None, local alignment, no fragment extension, one IgG per group, SEACR relaxed/norm
+input: "config/samplesheet_multi_ctrl_local.csv"
+normalisation_mode: "None"
+end_to_end: false
+extend_fragments: false
+seacr_norm: "norm"
+seacr_stringent: "relaxed"
+minimum_alignment_q_score: 10

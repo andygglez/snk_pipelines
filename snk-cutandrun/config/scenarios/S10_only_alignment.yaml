@@ -1,0 +1,4 @@
+# tests: --only_alignment --save_spikein_aligned --skip_fastqc
+only_alignment: true
+save_spikein_aligned: true
+skip_fastqc: true

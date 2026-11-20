@@ -1,0 +1,4 @@
+# tests: --only_filtering --skip_removeduplicates --mito_name null
+only_filtering: true
+skip_removeduplicates: true
+mito_name: ""

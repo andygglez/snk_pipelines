@@ -1,0 +1,3 @@
+# conf/test_full_small.config: 3 groups x 2 replicates, SEACR + MACS2 (seacr primary)
+input: "config/samplesheet_all_small_local.csv"
+peakcaller: "seacr,MACS2"

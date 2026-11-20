@@ -1,0 +1,8 @@
+# MACS2 primary (macs2,seacr), broad peaks, p-value cutoff, consensus over all samples
+input: "config/samplesheet_all_small_local.csv"
+peakcaller: "macs2,seacr"
+macs2_narrow_peak: false
+macs2_broad_cutoff: 0.1
+macs2_pvalue: 0.05
+consensus_peak_mode: "all"
+replicate_threshold: 2

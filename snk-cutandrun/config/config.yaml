@@ -1,0 +1,160 @@
+# =============================================================================
+# snk-cutandrun configuration — port of nf-core/cutandrun 3.2.2
+# (https://github.com/nf-core/cutandrun/tree/3.2.2, pinned revision 3.2.2)
+#
+# Every nf-core parameter (nextflow.config `params`) is accepted here under the
+# same name. A null nf-core default is written as "" (empty). Container images
+# are in config/containers.yaml.
+# =============================================================================
+
+# ---- Input / output ---------------------------------------------------------
+# nf-core samplesheet: group,replicate,fastq_1,fastq_2,control
+input: "config/samplesheet.csv"
+outdir: "results"
+# Intermediate files nf-core keeps only in its work/ directory.
+# "" = <outdir>/temp_workdir
+workdir: ""
+
+# ---- References -------------------------------------------------------------
+genome: ""                       # iGenomes key (config/igenomes.yaml)
+igenomes_base: "s3://ngi-igenomes/igenomes/"
+igenomes_ignore: false
+spikein_genome: "K12-MG1655"     # iGenomes key of the spike-in genome
+fasta: ""
+bowtie2: ""                      # bowtie2 index directory or .tar.gz
+gtf: ""
+gene_bed: ""
+blacklist: ""
+spikein_fasta: ""
+spikein_bowtie2: ""
+save_reference: false
+only_genome: false
+
+# ---- Input and merging ------------------------------------------------------
+save_merged_fastq: false
+only_input: false
+
+# ---- Pre-align QC -----------------------------------------------------------
+skip_fastqc: false
+only_preqc: false
+
+# ---- Trimming ---------------------------------------------------------------
+clip_r1: 0
+clip_r2: 0
+three_prime_clip_r1: 0
+three_prime_clip_r2: 0
+trim_nextseq: 0
+save_trimmed: false
+skip_trimming: false
+
+# ---- Alignment --------------------------------------------------------------
+aligner: "bowtie2"
+save_spikein_aligned: false
+save_unaligned: false
+only_alignment: false
+save_align_intermed: false
+end_to_end: true
+
+# ---- Filtering --------------------------------------------------------------
+minimum_alignment_q_score: 20
+remove_mitochondrial_reads: false
+mito_name: ""
+
+# ---- Deduplication ----------------------------------------------------------
+skip_removeduplicates: false
+dedup_target_reads: false
+only_filtering: false
+remove_linear_duplicates: false
+
+# ---- Read normalisation -----------------------------------------------------
+normalisation_mode: "Spikein"    # Spikein, RPKM, CPM, BPM, RPGC or None
+normalisation_binsize: 50
+normalisation_c: 10000
+igg_scale_factor: 0.5
+
+# ---- Peak calling -----------------------------------------------------------
+peakcaller: "seacr"              # seacr, macs2 or both ("seacr,macs2"); the first is primary
+use_control: true
+only_peak_calling: false
+extend_fragments: true
+seacr_norm: "non"
+seacr_stringent: "stringent"
+seacr_peak_threshold: 0.05
+macs2_pvalue: ""
+macs2_qvalue: 0.01
+macs_gsize: 2700000000.0
+macs2_narrow_peak: true
+macs2_broad_cutoff: 0.1
+
+# ---- Consensus peaks --------------------------------------------------------
+consensus_peak_mode: "group"     # group or all
+replicate_threshold: 1.0
+
+# ---- Reporting and visualisation --------------------------------------------
+skip_reporting: false
+skip_igv: false
+skip_heatmaps: false
+skip_dt_qc: false
+skip_peak_qc: false
+skip_preseq: false
+skip_multiqc: false
+dump_scale_factors: false
+igv_show_gene_names: true
+igv_sort_by_groups: true
+min_frip_overlap: 0.2
+min_peak_overlap: 0.2
+
+# ---- deepTools --------------------------------------------------------------
+dt_heatmap_gene_bodylen: 5000
+dt_heatmap_gene_beforelen: 3000
+dt_heatmap_gene_afterlen: 3000
+dt_heatmap_peak_beforelen: 3000
+dt_heatmap_peak_afterlen: 3000
+dt_qc_bam_binsize: 500
+dt_qc_corr_method: "pearson"
+fragment_size: 100               # PARAM NOT USED (as in nf-core)
+dt_calc_all_matrix: true
+
+# ---- Boilerplate (accepted; most have no effect outside Nextflow) ------------
+publish_dir_mode: "copy"
+multiqc_config: ""
+multiqc_title: ""
+multiqc_logo: ""
+multiqc_methods_description: ""
+email: ""
+email_on_fail: ""
+max_multiqc_email_size: "25.MB"
+plaintext_email: false
+monochrome_logs: false
+hook_url: ""
+help: false
+version: false
+singularity_pull_docker_container: false
+custom_config_version: "master"
+custom_config_base: "https://raw.githubusercontent.com/nf-core/configs/master"
+config_profile_name: ""
+config_profile_description: ""
+config_profile_contact: ""
+config_profile_url: ""
+validationFailUnrecognisedParams: false
+validationLenientMode: false
+validationShowHiddenParams: false
+validate_params: true
+
+# ---- Resources (conf/base.config labels, capped by max_cpus / max_memory) ----
+# Each rule uses the cpus/memory of its nf-core module label (and the
+# process-specific values of conf/resources.config). Command lines that print
+# the cpu count (samtools --threads, Trim Galore --cores) follow these values.
+max_cpus: 16
+max_memory: "128.GB"
+max_time: "240.h"
+resources:
+  process_single: {cpus: 1, memory: "6.GB"}
+  process_low: {cpus: 2, memory: "12.GB"}
+  process_medium: {cpus: 6, memory: "36.GB"}
+  process_high: {cpus: 12, memory: "72.GB"}
+  default: {cpus: 1, memory: "6.GB"}
+  blacklist_complement: {cpus: 1, memory: "2.GB"}
+  frag_len_hist: {cpus: 1, memory: "32.GB"}
+  computematrix: {cpus: 16, memory: "64.GB"}
+  plotheatmap: {cpus: 1, memory: "64.GB"}

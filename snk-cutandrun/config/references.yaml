@@ -1,0 +1,36 @@
+# Reference files this port needs, made by `pipeline references` (see
+# the references engine in pipeline.py and references/assemblies.yaml). Paths are relative to
+# <references>/<assembly>/; {asm} is the assembly name. Files no other entry
+# names are not read by the pipeline automatically: copy their paths into your
+# run config (fasta, gtf, gene_bed, blacklist). Indexes are not built here (a run
+# builds the bowtie2 index when `bowtie2` is empty; save_reference keeps it).
+# The spike-in genome (spikein_fasta / spikein_bowtie2) comes from iGenomes
+# (spikein_genome, default K12-MG1655) or your own files.
+# Each build command is the one of the port rule named in its comment, run in
+# that rule's image. Literal braces in `shell` are written {{ }}.
+
+files:
+  fasta:                       # -> fasta
+    catalog: fasta
+    out: "{asm}.fa"
+  gtf:                         # -> gtf
+    catalog: gtf
+    out: "{asm}.gtf"
+  blacklist:                   # -> blacklist
+    catalog: blacklist
+    out: "{asm}.blacklist.bed"
+  fai:                         # SAMTOOLS_FAIDX
+    from: [fasta]
+    out: "{asm}.fa.fai"
+    container: samtools
+    shell: "samtools faidx --fai-idx {output} {input[fasta]}"
+  sizes:                       # TARGET_CHROMSIZES (cut -f 1,2 of the .fai)
+    from: [fai]
+    out: "{asm}.chrom.sizes"
+    container: samtools
+    shell: "cut -f 1,2 {input[fai]} > {output}"
+  genes_names_bed:             # GTF2BED (bin/gtf2bed --names, igv_show_gene_names) -> gene_bed
+    from: [gtf]
+    out: "{asm}.genes.names.bed"
+    container: perl
+    shell: "perl {scripts}/gtf2bed --names {input[gtf]} > {output}"

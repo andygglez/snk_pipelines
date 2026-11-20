@@ -1,0 +1,82 @@
+# Singularity images used by each rule. Paths are relative to snk-cutandrun/ (or absolute).
+# Each is the image the matching nf-core/cutandrun 3.2.2 module pins
+# (modules/*/main.nf, https singularity URL). File names follow Nextflow's
+# NXF_SINGULARITY_CACHEDIR naming, so the nf-core reference run reuses them.
+containers:
+  # SAMPLESHEET_CHECK, IGV_SESSION (container "quay.io/biocontainers/python:3.8.3", docker-only)
+  python: containers/quay.io-biocontainers-python-3.8.3.img
+  # GUNZIP_*, UNTAR_*, CAT_FASTQ, AWK*, CUT*, SORT (linux modules)
+  ubuntu: containers/depot.galaxyproject.org-singularity-ubuntu-20.04.img
+  # GTF2BED
+  perl: containers/depot.galaxyproject.org-singularity-perl-5.26.2.img
+  # TABIX_BGZIPTABIX
+  tabix: containers/depot.galaxyproject.org-singularity-tabix-1.11--hdfd78af_0.img
+  # SAMTOOLS_FAIDX, SAMTOOLS_SORT/INDEX/STATS/FLAGSTAT/IDXSTATS, SAMTOOLS_VIEW (linear dedup)
+  samtools: containers/depot.galaxyproject.org-singularity-samtools-1.17--h00cdaf9_0.img
+  # CUSTOM_GETCHROMSIZES (TARGET_/SPIKEIN_CHROMSIZES)
+  samtools_chromsizes: containers/depot.galaxyproject.org-singularity-samtools-1.16.1--h6899075_1.img
+  # FILTER_READS:SAMTOOLS_VIEW (local for_patch module)
+  samtools_view: containers/depot.galaxyproject.org-singularity-samtools-1.15.1--h1170115_0.img
+  # SAMTOOLS_CUSTOMVIEW (fragment lengths)
+  samtools_customview: containers/depot.galaxyproject.org-singularity-samtools-1.19.2--h50ea8bc_0.img
+  # BEDTOOLS_SORT (for_patch), BEDTOOLS_INTERSECT, BEDTOOLS_COMPLEMENT
+  bedtools_230: containers/depot.galaxyproject.org-singularity-bedtools-2.30.0--hc088bd4_0.img
+  # BEDTOOLS_BAMTOBED, BEDTOOLS_GENOMECOV, BEDTOOLS_MERGE
+  bedtools_2310: containers/depot.galaxyproject.org-singularity-bedtools-2.31.0--hf5e1c6e_2.img
+  # PEAK_FRIP, PEAK_COUNTS
+  bedtools_2311: containers/depot.galaxyproject.org-singularity-bedtools-2.31.1--hf5e1c6e_0.img
+  # BOWTIE2_BUILD
+  bowtie2_build: containers/depot.galaxyproject.org-singularity-bowtie2-2.4.4--py39hbb4e92a_0.img
+  # BOWTIE2_ALIGN (bowtie2 + samtools + pigz)
+  bowtie2_align: containers/depot.galaxyproject.org-singularity-mulled-v2-ac74a7f02cebcfcc07d8e8d1d750af9c83b4d45a-a0ffedb52808e102887f6ce600d092675bf3528a-0.img
+  # FASTQC
+  fastqc: containers/depot.galaxyproject.org-singularity-fastqc-0.12.1--hdfd78af_0.img
+  # TRIMGALORE (for_patch)
+  trimgalore: containers/depot.galaxyproject.org-singularity-trim-galore-0.6.6--0.img
+  # PICARD_MARKDUPLICATES
+  picard: containers/depot.galaxyproject.org-singularity-picard-3.1.0--hdfd78af_0.img
+  # PRESEQ_LCEXTRAP
+  preseq: containers/depot.galaxyproject.org-singularity-preseq-3.1.2--h445547b_2.img
+  # DEEPTOOLS_* (bamCoverage, computeMatrix, plotHeatmap, multiBamSummary, plotCorrelation, plotPCA, plotFingerprint)
+  deeptools: containers/depot.galaxyproject.org-singularity-deeptools-3.5.1--py_0.img
+  # UCSC_BEDCLIP
+  ucsc_bedclip: containers/depot.galaxyproject.org-singularity-ucsc-bedclip-377--h0b8a92a_2.img
+  # UCSC_BEDGRAPHTOBIGWIG
+  ucsc_bedgraphtobigwig: containers/depot.galaxyproject.org-singularity-ucsc-bedgraphtobigwig-445--h954228d_0.img
+  # SEACR_CALLPEAK (SEACR 1.3 + bedtools + R)
+  seacr: containers/depot.galaxyproject.org-singularity-mulled-v2-03bfeb32fe80910c231f630d4262b83677c8c0f4-f4bb19b68e66de27e4c64306f951d5ff11919931-0.img
+  # MACS2_CALLPEAK
+  macs2: containers/depot.galaxyproject.org-singularity-macs2-2.2.7.1--py38h4a8c8d9_3.img
+  # FIND_UNIQUE_READS, FRAG_LEN_HIST, CALCULATE_PEAK_REPROD, PLOT_CONSENSUS_PEAKS (python + pandas/numpy/dask/seaborn/upsetplot)
+  python_report: containers/depot.galaxyproject.org-singularity-mulled-v2-f42a44964bca5225c7860882e231a7b5488b5485-47ef981087c59f79fdbcab4d9d7316e9ac2e688d-0.img
+  # MULTIQC, CUSTOM_DUMPSOFTWAREVERSIONS
+  multiqc: containers/depot.galaxyproject.org-singularity-multiqc-1.19--pyhdfd78af_0.img
+
+# Where each image above comes from (the URL the nf-core module pins).
+# `pipeline pull cutandrun` downloads any missing image from here; it has no
+# effect on runs. Compute nodes are offline, so pull on a login node first.
+container_urls:
+  python: docker://quay.io/biocontainers/python:3.8.3
+  ubuntu: https://depot.galaxyproject.org/singularity/ubuntu:20.04
+  perl: https://depot.galaxyproject.org/singularity/perl:5.26.2
+  tabix: https://depot.galaxyproject.org/singularity/tabix:1.11--hdfd78af_0
+  samtools: https://depot.galaxyproject.org/singularity/samtools:1.17--h00cdaf9_0
+  samtools_chromsizes: https://depot.galaxyproject.org/singularity/samtools:1.16.1--h6899075_1
+  samtools_view: https://depot.galaxyproject.org/singularity/samtools:1.15.1--h1170115_0
+  samtools_customview: https://depot.galaxyproject.org/singularity/samtools:1.19.2--h50ea8bc_0
+  bedtools_230: https://depot.galaxyproject.org/singularity/bedtools:2.30.0--hc088bd4_0
+  bedtools_2310: https://depot.galaxyproject.org/singularity/bedtools:2.31.0--hf5e1c6e_2
+  bedtools_2311: https://depot.galaxyproject.org/singularity/bedtools:2.31.1--hf5e1c6e_0
+  bowtie2_build: https://depot.galaxyproject.org/singularity/bowtie2:2.4.4--py39hbb4e92a_0
+  bowtie2_align: https://depot.galaxyproject.org/singularity/mulled-v2-ac74a7f02cebcfcc07d8e8d1d750af9c83b4d45a:a0ffedb52808e102887f6ce600d092675bf3528a-0
+  fastqc: https://depot.galaxyproject.org/singularity/fastqc:0.12.1--hdfd78af_0
+  trimgalore: https://depot.galaxyproject.org/singularity/trim-galore:0.6.6--0
+  picard: https://depot.galaxyproject.org/singularity/picard:3.1.0--hdfd78af_0
+  preseq: https://depot.galaxyproject.org/singularity/preseq:3.1.2--h445547b_2
+  deeptools: https://depot.galaxyproject.org/singularity/deeptools:3.5.1--py_0
+  ucsc_bedclip: https://depot.galaxyproject.org/singularity/ucsc-bedclip:377--h0b8a92a_2
+  ucsc_bedgraphtobigwig: https://depot.galaxyproject.org/singularity/ucsc-bedgraphtobigwig:445--h954228d_0
+  seacr: https://depot.galaxyproject.org/singularity/mulled-v2-03bfeb32fe80910c231f630d4262b83677c8c0f4:f4bb19b68e66de27e4c64306f951d5ff11919931-0
+  macs2: https://depot.galaxyproject.org/singularity/macs2:2.2.7.1--py38h4a8c8d9_3
+  python_report: https://depot.galaxyproject.org/singularity/mulled-v2-f42a44964bca5225c7860882e231a7b5488b5485:47ef981087c59f79fdbcab4d9d7316e9ac2e688d-0
+  multiqc: https://depot.galaxyproject.org/singularity/multiqc:1.19--pyhdfd78af_0

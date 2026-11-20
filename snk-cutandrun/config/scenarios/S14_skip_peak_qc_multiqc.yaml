@@ -1,0 +1,6 @@
+# RPKM normalisation, skip_peak_qc, skip_multiqc, no blacklist
+input: "config/samplesheet_all_small_local.csv"
+normalisation_mode: "RPKM"
+skip_peak_qc: true
+skip_multiqc: true
+blacklist: ""

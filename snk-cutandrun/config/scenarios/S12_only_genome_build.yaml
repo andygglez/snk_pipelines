@@ -1,0 +1,7 @@
+# tests: --only_genome --save_reference, bowtie2 indexes built from the FASTAs, GTF2BED
+only_genome: true
+save_reference: true
+bowtie2: ""
+spikein_bowtie2: ""
+gene_bed: ""
+igv_show_gene_names: false

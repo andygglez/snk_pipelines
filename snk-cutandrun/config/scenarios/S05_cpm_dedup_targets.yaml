@@ -1,0 +1,6 @@
+# deepTools CPM normalisation with IgG scale 0.1; duplicates removed from targets too
+input: "config/samplesheet_all_small_local.csv"
+normalisation_mode: "CPM"
+igg_scale_factor: 0.1
+dedup_target_reads: true
+dump_scale_factors: true

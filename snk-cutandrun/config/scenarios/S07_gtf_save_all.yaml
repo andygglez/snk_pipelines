@@ -1,0 +1,10 @@
+# GTF only (GTF2BED --names), every save_* option, single-control replicate mapping
+input: "config/samplesheet_single_ctrl_local.csv"
+gene_bed: ""
+save_reference: true
+save_merged_fastq: true
+save_trimmed: true
+save_spikein_aligned: true
+save_unaligned: true
+save_align_intermed: true
+dump_scale_factors: true
