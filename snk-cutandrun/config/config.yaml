@@ -8,7 +8,22 @@
 # =============================================================================
 
 # ---- Input / output ---------------------------------------------------------
-# nf-core samplesheet: group,replicate,fastq_1,fastq_2,control
+# Two samplesheet formats, told apart by the header:
+#  * port (as snk-chipseq): condition,protein,rep,type,fastq1,fastq2,scale_factor
+#    (condition, protein, rep, fastq1 and fastq2 are required; CUT&RUN is
+#    paired-end only). Sample ids are <condition>_<protein>_<rep>; rows sharing
+#    them are runs of one sample (merged). protein IgG or input (any case) marks
+#    a control: a target uses the control of its condition with the same rep,
+#    else that condition's only control (or, when only one condition has
+#    controls, those). type (broad | narrow, required for targets) sets the
+#    MACS2 mode of the protein and whether TSS heatmaps are drawn.
+#    scale_factor (default 1) scales the *.scaled bigWigs and is chipbinner's MS
+#    coefficient. With this format the bedGraphs/bigWigs are normalised as
+#    port_normalisation says (normalisation_mode is not used for them), and the
+#    port extensions below (sample bigWigs, per-protein heatmaps, scale-factor
+#    bar plots, chipbinner) run.
+#  * nf-core: group,replicate,fastq_1,fastq_2,control -- runs exactly as
+#    nf-core/cutandrun 3.2.2 (config/samplesheet_test.csv; used for validation).
 input: "config/samplesheet.csv"
 outdir: "results"
 # Intermediate files nf-core keeps only in its work/ directory.
@@ -71,6 +86,14 @@ normalisation_mode: "Spikein"    # Spikein, RPKM, CPM, BPM, RPGC or None
 normalisation_binsize: 50
 normalisation_c: 10000
 igg_scale_factor: 0.5
+# Port-format sheets only (nf-core sheets use normalisation_mode above):
+#   rpm     = 1e6 / mapped reads of the final BAM (reads per million)
+#   spikein = normalisation_c / reads aligned to the spike-in genome (nf-core's
+#             Spikein factor; needs normalisation_mode: Spikein and a spike-in
+#             genome, spikein_genome or spikein_fasta). A sample with no
+#             spike-in reads gets factor 1 (warning).
+# The *.scaled bigWigs multiply either one by the samplesheet scale_factor.
+port_normalisation: "rpm"
 
 # ---- Peak calling -----------------------------------------------------------
 peakcaller: "seacr"              # seacr, macs2 or both ("seacr,macs2"); the first is primary
@@ -115,6 +138,123 @@ dt_qc_corr_method: "pearson"
 fragment_size: 100               # PARAM NOT USED (as in nf-core)
 dt_calc_all_matrix: true
 
+# ---- Tracks and heatmaps (port-format samplesheet only; port extension) -----
+# 03_peak_calling/03_bed_to_bigwig/replicate_bws/<condition>_<protein>_<rep>.bigWig         RPM
+# 03_peak_calling/03_bed_to_bigwig/replicate_bws/<condition>_<protein>_<rep>.scaled.bigWig  RPM x scale_factor
+# 03_peak_calling/03_bed_to_bigwig/sample_bws/<condition>_<protein>.bigWig                  mean of the replicate bigWigs
+# 03_peak_calling/03_bed_to_bigwig/sample_bws/<condition>_<protein>.scaled.bigWig           that mean x the mean replicate scale_factor
+bigwig_merge_binsize: 10         # -bs of bigwigCompare / bigwigAverage for the sample bigWigs
+# 04_reporting/deeptools_heatmaps/proteins/<protein>/: per target protein (all
+# conditions together), bigWig kind (replicate, replicate_scaled, sample,
+# sample_scaled) and region set, one computeMatrix with its plotHeatmap and plotProfile:
+#   tss               reference-point on the TSS (narrow proteins only)
+#   genes             scale-regions over gene bodies (strand-aware: TSS on the left)
+#   intergenic        scale-regions over intergenic_bed, or (when empty) the gaps between
+#                     genes (bedtools complement of the gene BED)
+#   enhancers_center  reference-point on the centre of enhancer_bed regions
+#   enhancers_scaled  scale-regions over enhancer_bed regions
+# `blacklist`, when set, is passed as -bl. skip_heatmaps turns them off.
+enhancer_bed: ""                 # <path or URL: .bed(.gz), or "">; empty = no enhancer plots
+intergenic_bed: ""               # <path or URL: .bed(.gz), or "">; empty = built from the gene BED
+computematrix_scale_regions_args: "--binSize 500 -a 10000 -b 10000 -m 20000 --missingDataAsZero --skipZeros"
+computematrix_reference_point_args: "--referencePoint TSS --binSize 500 -a 10000 -b 10000 --missingDataAsZero --skipZeros"
+computematrix_enhancer_reference_point_args: "--referencePoint center --binSize 500 -a 10000 -b 10000 --missingDataAsZero --skipZeros"
+computematrix_processors: "max/2"  # computeMatrix -p (integer, "max/2" or "max")
+plotheatmap_args: "--dpi 600 --perGroup --colorMap Reds --heatmapWidth 10"  # run through scripts/deeptools_legend_outside.py
+plotprofile_args: "--dpi 600 --perGroup"  # run through scripts/deeptools_legend_outside.py
+
+# ---- Scale-factor bar plots (port-format samplesheet only) --------------------
+# 04_reporting/scale_factors/<protein>.scale_factors.barplot.<format> (+ .tsv):
+# one bar per condition = mean samplesheet scale_factor of its replicates, an
+# error bar and one dot per replicate. Made for every target protein with at
+# least one scale_factor written in the samplesheet.
+scale_factor_barplot:
+  enabled: true                  # [true, false]
+  title: "{protein}"             # {protein} is replaced by the protein name
+  xlabel: ""
+  ylabel: "Scale factor"
+  order: []                      # x-axis order of conditions; empty = samplesheet order
+  colors: ["#5677cd", "#000000", "#0e560e", "#4a1170"]  # by x position, or {condition: colour}
+  error: "sd"                    # ["sd", "sem"]
+  format: "pdf"                  # ["pdf", "png", "svg"]
+
+# ---- chipbinner (port-format samplesheet only; port extension) ----------------
+# Python port of padilr1/ChIPbinner (as in snk-chipseq): the final BAMs (the BAMs
+# peaks are called on) are counted in genome-wide bins, normalised (ChIPbinner
+# norm_bw), averaged over replicates, and two conditions are compared per
+# target protein with a genic/intergenic hexbin scatterplot, HDBSCAN clusters (a
+# grid of minpts x minsamps) and density-based scatterplots. No nf-core
+# counterpart; not reported in the software versions. Annotations: genome
+# chrom.sizes, the gene BED, the intergenic BED of the heatmaps and `blacklist`.
+# Image: containers.yaml `chipbinner`. Output: <outdir>/05_chipbinner/
+#   {MS,notMS}bigwigs/<condition>_<protein>_<rep>.binned.bw    per replicate (norm_bw)
+#   {MS,notMS}bigwigs_final/<condition>.<protein>.bw           mean of the replicates
+#   exploratory/<protein>_{PCA,correlation}_plot.<fmt>          all replicates of a protein
+#   comparisons/<treatment>_<baseline>/                          scatterplots, pre_clust files,
+#     clustering/ (HDBSCAN labels, annotated clusters, density plots), <protein>/differential|enrichment/
+chipbinner:
+  # One entry per comparison; chipbinner runs only while this list is not empty
+  # (comparisons: [] turns it off). Every option of an entry is shown below.
+  comparisons:
+    - baseline: T0           ### <samplesheet condition>  # x axis
+      treatment: T15         ### <samplesheet condition>  # y axis
+      proteins: all          ### <all, or a list of ChIP proteins>  # proteins present in both conditions
+      range: auto            ### <auto | [min, max] | {x: [min, max] | auto, y: [min, max] | auto}>  # plot limits; auto = plot_defaults.auto_quantiles of the data (default: full extent)
+      pow: 0.75              ### <number>  # exponent of the hexbin count shading
+      overrides: {}          ### <{protein: {range: ..., pow: ...}}>  # per-protein range / pow, e.g. {SPT5: {range: [-5, 1], pow: 1.25}}
+
+  binning:
+    bin_size: 10000          ### <integer>  # bp; bedtools makewindows -w over the genome chrom.sizes
+    windows: ""              ### <path to BED, or "">  # own bin template instead of bin_size
+  MS_normalize: false        ### [true, false]  # true: each replicate's samplesheet scale_factor is its MS coefficient (empty = 1); outputs go to MSbigwigs/
+  norm:                      # ChIPbinner::norm_bw
+    use_input: false         ### [true, false]  # log2(ChIP / input); input = the IgG/input control the samplesheet assigns to the replicate
+    depth_norm: true         ### [true, false]  # counts per million
+    raw_count_cutoff: 100    ### <number>  # keep bins with max(raw ChIP, raw input) > cutoff
+    pseudocount: 1.0e-15     ### <number>
+
+  plot_defaults:             # used when a comparison does not set range / pow
+    range: auto              ### <auto | [min, max] | {x: ..., y: ...}>
+    pow: 0.75                ### <number>
+    square_auto_range: true  ### [true, false]  # auto range: same limits on x and y
+    auto_quantiles: [0, 1]   ### <[lo, hi], 0 <= lo < hi <= 1>  # auto range = these quantiles of the shared bins per axis; [0, 1] = full extent (as the lab's ChIPbinner plots)
+  genic_plot:                # genic/intergenic scatterplot
+    hexbins: 150             ### <integer>
+    show_legend: false       ### [true, false]  # inset genic %/bin-count key in the scatterplot (the key is always written to legend.png)
+    legend_pos: right        ### ["left", "right"]
+    show_scales: true        ### [true, false]
+  density_plot:              # density-based scatterplots (one per grid point and cluster count)
+    hexbins: 150             ### <integer>
+    show_scales: true        ### [true, false]
+    include_additional_density_plot: true  ### [true, false]  # extra magma density panel
+    filter_extreme_bins: true  ### [true, false]  # drop bins outside the 1-99 % quantiles
+    cluster_colors: bright   ### ["bright", "alphabet"]  # alphabet = ChIPbinner's palette
+  clustering:                # HDBSCAN: one job per (minpts, minsamps); each gives one annotation per number_of_clusters
+    enabled: true            ### [true, false]  # false: stop after the scatterplots (no pre_clust, HDBSCAN, density plots; enrichment needs it)
+    minpts: [100, 400, 700, 1000]    ### <list of integers>  # min_cluster_size
+    minsamps: [100, 400, 700, 1000]  ### <list of integers>  # min_samples
+    number_of_clusters: [2, 3]       ### <list of integers, 2..25>
+    cluster_selection_method: eom    ### ["eom", "leaf"]
+  formats: [pdf, html]       ### <list of: html, pdf, png, svg>  # interactive html and/or static (kaleido) plots
+
+  pca:
+    enabled: true            ### [true, false]
+  correlation:
+    enabled: true            ### [true, false]
+    method: pearson          ### ["pearson", "spearman", "kendall"]
+  differential:              # ChIPbinner differentialBinAnalysis (ROTS) on the replicate bigWigs
+    enabled: false           ### [true, false]  # needs >= 2 replicates in both conditions
+    bootstrap: 1000          ### <integer>
+    K: 5000                  ### <integer>  # top-list size
+    clusters: {minpts: 100, minsamps: 100, number_of_clusters: 3}  ### <a clustering grid point>  # clusters to test (stats_per_cluster.csv)
+  enrichment:                # ChIPbinner enrich_clust (LOLA) of each cluster against a region database
+    enabled: false           ### [true, false]
+    db_dir: ""               ### <path to a LOLA regionDB/<genome> folder>  # required when enabled
+    regions: [genome_wide, genic, intergenic]  ### <list of: genome_wide, genic, intergenic>
+    n_elements: 10           ### <integer>  # top region sets plotted
+    cutoff_for_overlap: 0    ### <integer>
+    clusters: {minpts: 100, minsamps: 100, number_of_clusters: 3}  ### <a clustering grid point>
+
 # ---- Boilerplate (accepted; most have no effect outside Nextflow) ------------
 publish_dir_mode: "copy"
 multiqc_config: ""
@@ -158,3 +298,8 @@ resources:
   frag_len_hist: {cpus: 1, memory: "32.GB"}
   computematrix: {cpus: 16, memory: "64.GB"}
   plotheatmap: {cpus: 1, memory: "64.GB"}
+  # port extensions
+  bigwig_merge: {cpus: 6, memory: "8.GB"}        # bigwigCompare / bigwigAverage -p
+  protein_heatmap: {cpus: 12, memory: "72.GB"}   # per-protein computeMatrix
+  chipbinner: {cpus: 1, memory: "8.GB"}          # chipbinner rules
+  chipbinner_hdbscan: {cpus: 1, memory: "16.GB"} # one HDBSCAN grid point

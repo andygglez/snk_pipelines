@@ -1,0 +1,43 @@
+# Port-format samplesheet + every port extension, on the nf-core test data
+# (Rorqual, offline). Overlays test_local.yaml:
+#   run_snk.sh config/test_local.yaml config/scenarios/port_test.yaml
+# Two conditions (T0, T15) of a broad protein (H3K27me3; the T15 replicates are
+# the H3K4me3 test libraries standing in), a narrow protein with two runs merged
+# (T0 H3K4me3 rep 1), one IgG per condition and rep, scale factors on H3K27me3.
+# SEACR + MACS2 (narrow/broad per protein), per-protein heatmaps, scale-factor
+# bar plot, and chipbinner with use_input, MS_normalize and differential on
+# (small bins and HDBSCAN grid: the libraries are 10k read pairs on chr20).
+# Not an nf-core scenario: there is nothing to compare against.
+input: "config/samplesheet_port_local.csv"
+outdir: "results_port_test"
+peakcaller: "seacr,macs2"
+
+chipbinner:
+  comparisons:
+    - baseline: T0
+      treatment: T15
+      proteins: [H3K27me3]
+      range: auto
+      pow: 0.75
+      overrides: {H3K27me3: {pow: 1.0}}
+  binning:
+    bin_size: 10000
+  MS_normalize: true
+  norm:
+    use_input: true
+    raw_count_cutoff: 0
+    pseudocount: 1.0e-3
+  clustering:
+    minpts: [20, 50]
+    minsamps: [20, 50]
+    number_of_clusters: [2, 3]
+  formats: [pdf, html]
+  differential:
+    enabled: true
+    bootstrap: 100
+    K: 1000
+    clusters: {minpts: 20, minsamps: 20, number_of_clusters: 2}
+
+resources:
+  chipbinner: {cpus: 1, memory: "4.GB"}
+  chipbinner_hdbscan: {cpus: 1, memory: "4.GB"}

@@ -51,6 +51,12 @@ containers:
   python_report: containers/depot.galaxyproject.org-singularity-mulled-v2-f42a44964bca5225c7860882e231a7b5488b5485-47ef981087c59f79fdbcab4d9d7316e9ac2e688d-0.img
   # MULTIQC, CUSTOM_DUMPSOFTWAREVERSIONS
   multiqc: containers/depot.galaxyproject.org-singularity-multiqc-1.19--pyhdfd78af_0.img
+  # Port extensions (port-format samplesheets only; no nf-core module):
+  # bigwigCompare / bigwigAverage (deepTools >= 3.5.2), per-protein heatmaps and
+  # profiles, scale-factor bar plots (python3 + matplotlib) -- snk-chipseq's image
+  deeptools_ext: containers/depot.galaxyproject.org-singularity-deeptools-3.5.5--pyhdfd78af_0.img
+  # chipbinner rules: built from containers/chipbinner.def
+  chipbinner: containers/chipbinner.sif
 
 # Where each image above comes from (the URL the nf-core module pins).
 # `pipeline pull cutandrun` downloads any missing image from here; it has no
@@ -80,3 +86,9 @@ container_urls:
   macs2: https://depot.galaxyproject.org/singularity/macs2:2.2.7.1--py38h4a8c8d9_3
   python_report: https://depot.galaxyproject.org/singularity/mulled-v2-f42a44964bca5225c7860882e231a7b5488b5485:47ef981087c59f79fdbcab4d9d7316e9ac2e688d-0
   multiqc: https://depot.galaxyproject.org/singularity/multiqc:1.19--pyhdfd78af_0
+  deeptools_ext: https://depot.galaxyproject.org/singularity/deeptools:3.5.5--pyhdfd78af_0
+
+# Images built from an Apptainer definition file instead of downloaded
+# (`pipeline pull cutandrun` runs apptainer build --fakeroot; needs internet).
+container_defs:
+  chipbinner: containers/chipbinner.def

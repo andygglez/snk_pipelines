@@ -1,0 +1,5 @@
+# port_test with spike-in normalisation of the port bigWigs (overlay after port_test.yaml):
+#   run_snk.sh config/test_local.yaml config/scenarios/port_test.yaml config/scenarios/port_spikein.yaml
+outdir: "results_port_spikein"
+normalisation_mode: "Spikein"
+port_normalisation: "spikein"

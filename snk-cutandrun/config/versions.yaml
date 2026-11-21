@@ -351,6 +351,7 @@ NFCORE_CUTANDRUN:CUTANDRUN:FRAG_LEN_HIST:
 NFCORE_CUTANDRUN:CUTANDRUN:MACS2_CALLPEAK_IGG:
   rules:
   - macs2_callpeak
+  - macs2_callpeak_narrow
   tools:
   - - macs2
     - macs2 --version | sed -e "s/macs2 //g"
@@ -358,6 +359,7 @@ NFCORE_CUTANDRUN:CUTANDRUN:MACS2_CALLPEAK_IGG:
 NFCORE_CUTANDRUN:CUTANDRUN:MACS2_CALLPEAK_NOIGG:
   rules:
   - macs2_callpeak
+  - macs2_callpeak_narrow
   tools:
   - - macs2
     - macs2 --version | sed -e "s/macs2 //g"

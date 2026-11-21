@@ -8,7 +8,7 @@
     pipeline references -p DIR [-a ASM] [--pipeline NAME ...]
                                                download/build reference files
 
-<name> is the pipeline's official name (rnaseq, chipseq, atacseq, hic, wgbs);
+<name> is the pipeline's official name (rnaseq, chipseq, atacseq, hic, wgbs, cutandrun);
 the port directory's suffix also works (methylseq -> wgbs). Runs happen in
 the current directory (or --workdir): outputs and relative paths in CONFIG are
 resolved there, not inside the repository.
@@ -59,6 +59,7 @@ NAMES = {
     "atacseq": "snk-atacseq",
     "hic": "snk-hic",
     "wgbs": "snk-methylseq",
+    "cutandrun": "snk-cutandrun",
 }
 
 
