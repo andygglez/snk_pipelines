@@ -20,3 +20,18 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = ["pipeline"]
+
+# `pipeline agents` (langagents/, a uv workspace member). Optional so that
+# `pipeline run` keeps needing only snakemake + PyYAML:
+#   uv sync --extra agents
+[project.optional-dependencies]
+agents = ["langagents"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv.workspace]
+members = ["langagents"]
+
+[tool.uv.sources]
+langagents = { workspace = true }

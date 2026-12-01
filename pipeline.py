@@ -7,6 +7,7 @@
     pipeline run    <name> -c CONFIG [-t N]    run the port with apptainer
     pipeline references -p DIR [-a ASM] [--pipeline NAME ...]
                                                download/build reference files
+    pipeline agents [--model ALIAS] [-w DIR]   chat with the agents (langagents/)
 
 <name> is the pipeline's official name (rnaseq, chipseq, atacseq, hic, wgbs, cutandrun);
 the port directory's suffix also works (methylseq -> wgbs). Runs happen in
@@ -303,8 +304,48 @@ def cmd_pull(args):
         die(f"{len(failed)} image(s) not downloaded: {', '.join(failed)}")
 
 
+def snakemake_command(name, configfile, workdir, threads=1, dry_run=False,
+                      binds=(), auto_bind=True, snakemake=None, extra=()):
+    """The snakemake command line that `pipeline run` executes.
+
+    Pure: creates no directory and checks no image (cmd_run does both)."""
+    pdir = port_dir(name)
+    configfile = os.path.abspath(configfile)
+    workdir = os.path.abspath(workdir)
+    all_binds = [workdir] + [os.path.abspath(b) for b in binds]
+    if auto_bind:
+        all_binds += auto_binds(configfile, workdir)
+    # Snakemake runs every container with `--home <workdir>`, and workdir is
+    # also in `binds`: the same path mounted twice leaves the container's cwd
+    # empty and read-only on Rorqual compute nodes (rules without shadow then
+    # cannot see results/). A later --home in --apptainer-args wins, so HOME
+    # goes to its own directory; --pwd pins the cwd to workdir. Shadow rules
+    # are unaffected: Snakemake appends its own --pwd <shadow dir> after these.
+    apptainer_home = os.path.join(workdir, ".snakemake", "apptainer_home")
+    cmd = [
+        find_snakemake(snakemake),
+        "--snakefile", os.path.join(pdir, "Snakefile"),
+        "--directory", workdir,
+        # Port defaults first, the user's config last (later files win). Passed
+        # explicitly because the Snakefile's own `configfile:` paths are
+        # relative and would be looked up in workdir.
+        "--configfile",
+        os.path.join(pdir, "config", "config.yaml"),
+        os.path.join(pdir, "config", "containers.yaml"),
+        configfile,
+        "--cores", str(threads),
+        "--sdm", "apptainer",
+        "--apptainer-args",
+        f"--home {apptainer_home} --pwd {workdir} --bind " + ",".join(dict.fromkeys(all_binds)),
+    ]
+    if dry_run:
+        cmd.append("--dry-run")
+    cmd += list(extra)
+    return cmd
+
+
 def cmd_run(args):
-    pdir = port_dir(args.name)
+    port_dir(args.name)  # unknown names fail before anything else
     configfile = os.path.abspath(args.configfile)
     if not os.path.isfile(configfile):
         die(f"config file not found: {args.configfile}")
@@ -319,43 +360,32 @@ def cmd_run(args):
         else:
             die(msg)
 
-    binds = [workdir] + [os.path.abspath(b) for b in args.bind]
-    if not args.no_auto_bind:
-        binds += auto_binds(configfile, workdir)
-    # Snakemake runs every container with `--home <workdir>`, and workdir is
-    # also in `binds`: the same path mounted twice leaves the container's cwd
-    # empty and read-only on Rorqual compute nodes (rules without shadow then
-    # cannot see results/). A later --home in --apptainer-args wins, so HOME
-    # goes to its own directory; --pwd pins the cwd to workdir. Shadow rules
-    # are unaffected: Snakemake appends its own --pwd <shadow dir> after these.
-    apptainer_home = os.path.join(workdir, ".snakemake", "apptainer_home")
+    cmd = snakemake_command(args.name, configfile, workdir, args.threads, args.dry_run,
+                            args.bind, not args.no_auto_bind, args.snakemake,
+                            args.snakemake_args)
     if not args.dry_run:
-        os.makedirs(apptainer_home, exist_ok=True)
-    cmd = [
-        find_snakemake(args.snakemake),
-        "--snakefile", os.path.join(pdir, "Snakefile"),
-        "--directory", workdir,
-        # Port defaults first, the user's config last (later files win). Passed
-        # explicitly because the Snakefile's own `configfile:` paths are
-        # relative and would be looked up in workdir.
-        "--configfile",
-        os.path.join(pdir, "config", "config.yaml"),
-        os.path.join(pdir, "config", "containers.yaml"),
-        configfile,
-        "--cores", str(args.threads),
-        "--sdm", "apptainer",
-        "--apptainer-args",
-        f"--home {apptainer_home} --pwd {workdir} --bind " + ",".join(dict.fromkeys(binds)),
-    ]
-    if args.dry_run:
-        cmd.append("--dry-run")
-    cmd += args.snakemake_args
-
-    if not args.dry_run and not (shutil.which("apptainer") or shutil.which("singularity")):
-        print("pipeline: warning: apptainer not on PATH (on Rorqual: module load "
-              "apptainer)", file=sys.stderr)
+        os.makedirs(os.path.join(workdir, ".snakemake", "apptainer_home"), exist_ok=True)
+        if not (shutil.which("apptainer") or shutil.which("singularity")):
+            print("pipeline: warning: apptainer not on PATH (on Rorqual: module load "
+                  "apptainer)", file=sys.stderr)
     print("+ " + shlex.join(cmd), file=sys.stderr, flush=True)
     sys.exit(subprocess.call(cmd))
+
+
+def run_agents(argv):
+    """`pipeline agents ...`: hand over to langagents (imported lazily, so that
+    the rest of this script keeps needing only PyYAML)."""
+    try:
+        from langagents.cli import main as agents_main
+    except ModuleNotFoundError as exc:
+        src = os.path.join(REPO, "langagents", "src")
+        if exc.name == "langagents" and os.path.isdir(src) and src not in sys.path:
+            sys.path.insert(0, src)  # package present but not installed
+            return run_agents(argv)
+        die(f"`pipeline agents` needs the langagents package and its dependencies "
+            f"({exc.name} not found). Install them with: "
+            f"uv sync --extra agents (in {REPO})")
+    sys.exit(agents_main(argv))
 
 
 def official_name(name):
@@ -1033,7 +1063,12 @@ def main():
     p.add_argument("--snakemake", help="snakemake executable [PATH lookup]")
     p.set_defaults(func=cmd_run)
 
+    sub.add_parser("agents", add_help=False,
+                   help="chat with the LangGraph agents (langagents/; `pipeline agents -h`)")
+
     argv = sys.argv[1:]
+    if argv[:1] == ["agents"]:
+        run_agents(argv[1:])
     extra = []
     if "--" in argv:
         i = argv.index("--")
